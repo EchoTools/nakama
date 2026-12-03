@@ -61,23 +61,17 @@ func filterRemoteLogs(logs []string) []string {
 	return filteredLogs
 }
 
-const (
-	maxRemoteLogEntries = 50         // max log entries per packet
-	maxRemoteLogPayload = 256 * 1024 // 256KB total payload limit
-)
+// maxRemoteLogPayload is the byte cap on one set's entries; it is the OOM guard
+// from 12d90d0ab, whose measured cause was queued JSON copies of whole payloads,
+// i.e. bytes. There is deliberately no cap on entry count: memory follows bytes,
+// and the wire decoder already refuses more than evr.MaxStringTableEntries
+// (1024) entries. A 50-entry cap here cut an 8-player post-match set (72
+// entries) before POST_MATCH_MATCH_TYPE_STATS reached most of its players.
+const maxRemoteLogPayload = 256 * 1024 // 256KB total payload limit
 
-// prepareRemoteLogs filters a log set and then caps it to maxRemoteLogEntries and
-// maxRemoteLogPayload.
-//
-// Filtering comes first on purpose. Browsing the customization room logs one
-// "Customization Item Preview" per item, and those are filtered out anyway; capping
-// first let them fill the 50 entries, so the CUSTOMIZATION_METRICS_PAYLOAD equip
-// after them was cut off and never saved.
-func prepareRemoteLogs(logs []string) []string {
-	logs = filterRemoteLogs(logs)
-	if len(logs) > maxRemoteLogEntries {
-		logs = logs[:maxRemoteLogEntries]
-	}
+// capRemoteLogs applies the payload gates to a set's raw entries and returns
+// the entries to keep. It must run before filtering.
+func capRemoteLogs(logs []string) []string {
 	totalSize := 0
 	for i, log := range logs {
 		totalSize += len(log)
@@ -88,9 +82,25 @@ func prepareRemoteLogs(logs []string) []string {
 	return logs
 }
 
-func (p *EvrPipeline) processRemoteLogSets(ctx context.Context, _ *zap.Logger, session *sessionWS, evrID evr.EvrId, request *evr.RemoteLogSet) error {
-	request.Logs = prepareRemoteLogs(request.Logs)
-	filteredLogs := request.Logs
+// applyRemoteLogCaps caps a set's entries and, when anything was dropped,
+// says so: one Warn naming the session, the entries kept and the entries dropped.
+func applyRemoteLogCaps(logger *zap.Logger, sessionID string, logs []string) []string {
+	kept := capRemoteLogs(logs)
+	if dropped := len(logs) - len(kept); dropped > 0 {
+		logger.Warn("Remote log set truncated by payload cap",
+			zap.String("sid", sessionID),
+			zap.Int("kept", len(kept)),
+			zap.Int("dropped", dropped))
+	}
+	return kept
+}
+
+func (p *EvrPipeline) processRemoteLogSets(ctx context.Context, logger *zap.Logger, session *sessionWS, evrID evr.EvrId, request *evr.RemoteLogSet) error {
+	request.Logs = applyRemoteLogCaps(logger, session.id.String(), request.Logs)
+
+	// Filter once, use everywhere
+	filteredLogs := filterRemoteLogs(request.Logs)
+	request.Logs = filteredLogs
 
 	if !session.userID.IsNil() {
 		p.userRemoteLogJournalRegistry.Add(session.id, session.userID, filteredLogs)

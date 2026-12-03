@@ -94,18 +94,23 @@ func InitializeEvrRuntimeModule(ctx context.Context, logger runtime.Logger, db *
 		return fmt.Errorf("DISCORD_BOT_TOKEN is required but not set")
 	} else {
 		if dg, err = discordgo.New("Bot " + appBotToken); err != nil {
-			logger.Error("Unable to create bot", zap.Error(err))
+			LogError(logger, "Unable to create bot", zap.Error(err))
 			return fmt.Errorf("unable to create discord bot: %w", err)
 		}
 		dg.StateEnabled = true
 
 		// Gate all Discord REST calls through a concurrency-limiting
 		// semaphore to prevent goroutine pileup during rate-limit storms.
-		dg.Client.Transport = newDiscordRESTLimiter(dg.Client.Transport)
+		restLimiter := newDiscordRESTLimiter(dg.Client.Transport)
+		restLimiter.logger = logger
+		dg.Client.Transport = restLimiter
 	}
 
 	// Register RPC's for device linking
 	rpcHandler := NewRPCHandler(ctx, db, dg)
+	if gnk, ok := nk.(*RuntimeGoNakamaModule); ok {
+		rpcHandler.sessionKey = gnk.config.GetSession().EncryptionKey
+	}
 
 	// Register all EVR RPCs with authorization middleware
 	if err = RegisterEVRRPCs(ctx, logger, db, nk, initializer, rpcHandler, sbmm); err != nil {
@@ -115,7 +120,7 @@ func InitializeEvrRuntimeModule(ctx context.Context, logger runtime.Logger, db *
 	if db != nil && nk != nil { // Avoid panic's during some automated tests
 		go func() {
 			if err := RegisterIndexes(initializer); err != nil {
-				logger.Error("Failed to register indexes", zap.Error(err))
+				LogError(logger, "Failed to register indexes", zap.Error(err))
 			}
 		}()
 
@@ -194,7 +199,7 @@ func InitializeEvrRuntimeModule(ctx context.Context, logger runtime.Logger, db *
 	var mongoClient *mongo.Client
 	if mongoURI := vars["MONGODB_URI"]; mongoURI != "" {
 		if mongoClient, err = connectMongoDB(ctx, mongoURI); err != nil {
-			logger.Warn("Failed to connect to MongoDB, match summarization will not be available", zap.Error(err))
+			LogWarn(logger, "Failed to connect to MongoDB, match summarization will not be available", zap.Error(err))
 		}
 	} else {
 		logger.Info("MongoDB URI not configured, match summarization will not be available")
@@ -204,11 +209,11 @@ func InitializeEvrRuntimeModule(ctx context.Context, logger runtime.Logger, db *
 		globalMongoClient.Store(mongoClient)
 
 		if err := EnsureGuildAuditLogIndexes(ctx, mongoClient); err != nil {
-			logger.Warn("Failed to create guild audit log indexes", zap.Error(err))
+			LogWarn(logger, "Failed to create guild audit log indexes", zap.Error(err))
 		}
 
 		if err := EnsurePlayerMatchResultIndexes(ctx, mongoClient); err != nil {
-			logger.Warn("Failed to create player match result indexes", zap.Error(err))
+			LogWarn(logger, "Failed to create player match result indexes", zap.Error(err))
 		}
 
 		if err := RegisterSessionEventRPCs(ctx, logger, db, nk, initializer, mongoClient); err != nil {
@@ -221,11 +226,11 @@ func InitializeEvrRuntimeModule(ctx context.Context, logger runtime.Logger, db *
 	var journalRedisClient *redis.Client
 	if vars["JOURNAL_REDIS_URI"] != "" {
 		if journalRedisClient, err = connectRedis(ctx, vars["JOURNAL_REDIS_URI"]); err != nil {
-			logger.Warn("Failed to connect to Redis for event journaling", zap.Error(err))
+			LogWarn(logger, "Failed to connect to Redis for event journaling", zap.Error(err))
 		}
 	} else if vars["VRML_REDIS_URI"] != "" {
 		if journalRedisClient, err = connectRedis(ctx, vars["VRML_REDIS_URI"]); err != nil {
-			logger.Warn("Failed to connect to Redis for event journaling", zap.Error(err))
+			LogWarn(logger, "Failed to connect to Redis for event journaling", zap.Error(err))
 		}
 	}
 
@@ -672,6 +677,10 @@ func GetPartyGroupUserIDs(ctx context.Context, nk runtime.NakamaModule, groupNam
 	if groupName == "" {
 		return nil, status.Error(codes.InvalidArgument, "user ID is required")
 	}
+	if groupName == tabletPartyGroup {
+		// The tablet marker is shared by every tablet player; it names no group to list.
+		return nil, status.Error(codes.InvalidArgument, "tablet is not a party group")
+	}
 
 	objs, _, err := nk.StorageIndexList(ctx, SystemUserID, ActivePartyGroupIndex, fmt.Sprintf("+value.group_id:%s", Query.EscapeIndexValue(groupName)), 100, nil, "")
 	if err != nil {
@@ -718,12 +727,13 @@ func getPartyMembersForUser(ctx context.Context, nk runtime.NakamaModule, partyR
 		return []string{userID}
 	}
 
-	if settings.LobbyGroupName == "" {
+	groupName := lobbyGroupNameFromSettings(settings)
+	if groupName == "" {
 		return []string{userID}
 	}
 
 	// Look up the party UUID from the registry instead of deriving it deterministically.
-	partyUUID, ok := partyRegistry.LookupGroupPartyID(settings.LobbyGroupName)
+	partyUUID, ok := partyRegistry.LookupGroupPartyID(groupName)
 	if !ok {
 		return []string{userID}
 	}

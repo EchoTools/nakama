@@ -25,7 +25,7 @@ func AfterReadStorageObjectsHook(ctx context.Context, logger runtime.Logger, db 
 
 	vars, err := intents.SessionVarsFromRuntimeContext(ctx)
 	if err != nil {
-		logger.Error("Failed to parse session variables from context", zap.Error(err))
+		LogError(logger, "Failed to parse session variables from context", zap.Error(err))
 		return err
 	}
 
@@ -70,7 +70,7 @@ func AfterReadStorageObjectsHook(ctx context.Context, logger runtime.Logger, db 
 			// retry as the system user
 			objs, err := nk.StorageRead(ctx, ops)
 			if err != nil {
-				logger.Error("Failed to read storage objects as system user", zap.Error(err))
+				LogError(logger, "Failed to read storage objects as system user", zap.Error(err))
 				return err
 			}
 			for _, obj := range objs {
@@ -96,7 +96,7 @@ func AfterReadStorageObjectsHook(ctx context.Context, logger runtime.Logger, db 
 func checkStorageObjectAuthorization(ctx context.Context, logger runtime.Logger) (bool, error) {
 	vars, err := intents.SessionVarsFromRuntimeContext(ctx)
 	if err != nil {
-		logger.Error("Failed to parse session variables from context", zap.Error(err))
+		LogError(logger, "Failed to parse session variables from context", zap.Error(err))
 		return false, err
 	}
 
@@ -178,7 +178,7 @@ func BeforeListMatchesHook(ctx context.Context, logger runtime.Logger, db *sql.D
 
 	vars, err := intents.SessionVarsFromRuntimeContext(ctx)
 	if err != nil {
-		logger.Error("Failed to parse session variables from context", zap.Error(err))
+		LogError(logger, "Failed to parse session variables from context", zap.Error(err))
 		return nil, err
 	}
 
@@ -364,10 +364,14 @@ func registerAPIGuards(initializer runtime.Initializer) error {
 }
 
 // AfterListMatchesHook filters match data based on user permissions.
-// - Complete match data is shown only for guilds where user has audit role OR is the server host
-// - Global operators can see client IPs
-// - Public match label data is available for any guild the user is a member of
-// - Suspended users see no match data except for servers they run
+//   - Complete match data is shown only for guilds where user has audit role OR is the server host
+//   - Global operators can see client IPs
+//   - Player location (client IPs, geohashes) is shown only to global operators and members of
+//     Global Private Data Access; everyone else gets RedactPlayerLocation()
+//   - A player in a match sees that match's public label plus its players (display name, team,
+//     user_id, discord_id): no endpoint, session, party or evr ids, reservations or client location
+//   - Public match label data is available for any guild the user is a member of
+//   - Suspended users see no match data except for servers they run
 func AfterListMatchesHook(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, out *api.MatchList, in *api.ListMatchesRequest) error {
 	if out == nil || len(out.Matches) == 0 {
 		return nil
@@ -383,7 +387,7 @@ func AfterListMatchesHook(ctx context.Context, logger runtime.Logger, db *sql.DB
 	// Get session vars for permission checks
 	vars, err := intents.SessionVarsFromRuntimeContext(ctx)
 	if err != nil {
-		logger.Error("Failed to parse session variables", zap.Error(err))
+		LogError(logger, "Failed to parse session variables", zap.Error(err))
 		return err
 	}
 
@@ -392,18 +396,22 @@ func AfterListMatchesHook(ctx context.Context, logger runtime.Logger, db *sql.DB
 	// Fetch user's guild memberships and roles
 	userGroups, _, err := nk.UserGroupsList(ctx, userID, 100, nil, "")
 	if err != nil {
-		logger.Error("Failed to fetch user groups", zap.Error(err))
+		LogError(logger, "Failed to fetch user groups", zap.Error(err))
 		return err
 	}
 
 	// Build a map of group IDs the user is a member of
 	memberGroupIDs := make(map[string]bool)
 	isGlobalOperatorMember := false
+	hasPrivateDataAccess := false
 	for _, ug := range userGroups {
 		if ug.State != nil && ug.State.Value <= 2 { // Member, Admin, or Superadmin
 			memberGroupIDs[ug.Group.Id] = true
 			if ug.Group != nil && ug.Group.Name == GroupGlobalOperators {
 				isGlobalOperatorMember = true
+			}
+			if ug.Group != nil && ug.Group.Name == GroupGlobalPrivateDataAccess {
+				hasPrivateDataAccess = true
 			}
 		}
 	}
@@ -422,7 +430,7 @@ func AfterListMatchesHook(ctx context.Context, logger runtime.Logger, db *sql.DB
 	if len(groupIDs) > 0 {
 		ggs, err := GuildGroupsLoad(ctx, nk, groupIDs)
 		if err != nil {
-			logger.Warn("Failed to load guild groups", zap.Error(err))
+			LogWarn(logger, "Failed to load guild groups", zap.Error(err))
 		} else {
 			for _, gg := range ggs {
 				guildGroups[gg.ID().String()] = gg
@@ -436,7 +444,7 @@ func AfterListMatchesHook(ctx context.Context, logger runtime.Logger, db *sql.DB
 	// Filter each match based on permissions
 	filteredMatches := make([]*api.Match, 0, len(out.Matches))
 	for _, match := range out.Matches {
-		filteredMatch := filterMatchForUser(match, userID, isGlobalOperator, guildGroups, suspendedGroupIDs, memberGroupIDs)
+		filteredMatch := filterMatchForUser(match, userID, isGlobalOperator, hasPrivateDataAccess, guildGroups, suspendedGroupIDs, memberGroupIDs)
 		if filteredMatch != nil {
 			filteredMatches = append(filteredMatches, filteredMatch)
 		}
@@ -481,7 +489,7 @@ func filterMatchesForAnonymous(out *api.MatchList) error {
 	return nil
 }
 
-func filterMatchForUser(match *api.Match, userID string, isGlobalOperator bool, guildGroups map[string]*GuildGroup, suspendedGroupIDs, memberGroupIDs map[string]bool) *api.Match {
+func filterMatchForUser(match *api.Match, userID string, isGlobalOperator, hasPrivateDataAccess bool, guildGroups map[string]*GuildGroup, suspendedGroupIDs, memberGroupIDs map[string]bool) *api.Match {
 	// Parse the label
 	if match.Label == nil {
 		return nil
@@ -517,18 +525,31 @@ func filterMatchForUser(match *api.Match, userID string, isGlobalOperator bool, 
 		isAuditor = gg.IsAuditor(userID) || gg.IsEnforcer(userID)
 	}
 
+	// A player in the match (never a reservation: a held seat is not a
+	// participant) gets the public label plus a minimal players list.
+	isParticipant := label.HasParticipant(userID)
+
 	// Global operators can see all match data
 	canSeeFullData := isGlobalOperator || isServerHost || isAuditor
 
-	// Can see client IPs only if global operator
+	// Can see the server endpoint only if global operator
 	canSeeClientIPs := isGlobalOperator
+
+	// Can see player location (client IPs, geohashes) only if global operator
+	// or in the Global Private Data Access group.
+	canSeePlayerLocation := isGlobalOperator || hasPrivateDataAccess
 
 	// Create filtered label based on permissions
 	var labelJSON []byte
 	var err error
 	if canSeeFullData {
 		filteredLabel := createFullMatchLabel(label, canSeeClientIPs)
+		if !canSeePlayerLocation {
+			filteredLabel = filteredLabel.RedactPlayerLocation()
+		}
 		labelJSON, err = json.Marshal(filteredLabel)
+	} else if isParticipant {
+		labelJSON, err = json.Marshal(createParticipantMatchLabel(label))
 	} else if isMember || label.IsPublic() {
 		publicLabel := createPublicMatchLabel(label)
 		labelJSON, err = json.Marshal(publicLabel)
@@ -549,6 +570,20 @@ func filterMatchForUser(match *api.Match, userID string, isGlobalOperator bool, 
 		TickRate:      match.TickRate,
 		HandlerName:   match.HandlerName,
 	}
+}
+
+// HasParticipant reports whether userID is a connected player in the label's
+// Players. A reservation (a held seat) does not count.
+func (l *MatchLabel) HasParticipant(userID string) bool {
+	if l == nil || userID == "" {
+		return false
+	}
+	for _, p := range l.Players {
+		if !p.IsReservation && p.UserID == userID {
+			return true
+		}
+	}
+	return false
 }
 
 // PublicMatchLabel contains only publicly visible match information
@@ -607,6 +642,37 @@ func createPublicMatchLabel(label *MatchLabel) *PublicMatchLabel {
 	}
 
 	return public
+}
+
+// ParticipantPlayer is the only part of a player entry a fellow participant sees.
+type ParticipantPlayer struct {
+	DisplayName string    `json:"display_name,omitempty"`
+	Team        TeamIndex `json:"team"`
+	UserID      string    `json:"user_id,omitempty"`
+	DiscordID   string    `json:"discord_id,omitempty"`
+}
+
+// ParticipantMatchLabel is the public label plus the match's connected players,
+// as shown to a player in that match.
+type ParticipantMatchLabel struct {
+	*PublicMatchLabel
+	Players []ParticipantPlayer `json:"players"`
+}
+
+func createParticipantMatchLabel(label *MatchLabel) *ParticipantMatchLabel {
+	players := make([]ParticipantPlayer, 0, len(label.Players))
+	for _, p := range label.Players {
+		if p.IsReservation {
+			continue
+		}
+		players = append(players, ParticipantPlayer{
+			DisplayName: p.DisplayName,
+			Team:        p.Team,
+			UserID:      p.UserID,
+			DiscordID:   p.DiscordID,
+		})
+	}
+	return &ParticipantMatchLabel{PublicMatchLabel: createPublicMatchLabel(label), Players: players}
 }
 
 func createFullMatchLabel(label *MatchLabel, includeClientIPs bool) *MatchLabel {

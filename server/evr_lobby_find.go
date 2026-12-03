@@ -159,6 +159,8 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 				p.cancelTicketForLateArrival(ctx, logger, session, lobbyParams, lobbyGroup)
 			}
 
+			followStarted := time.Now()
+			lobbyParams.followRelease = nil
 			if p.TryFollowPartyLeader(ctx, logger, session, lobbyParams, lobbyGroup) {
 				return nil
 			}
@@ -222,7 +224,8 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 					}
 					// Non-social mode: release the follower to independent matchmaking.
 					logger.Info("Follower cannot join leader's match, releasing to independent matchmaking",
-						zap.String("mode", lobbyParams.Mode.String()))
+						append([]zap.Field{zap.String("mode", lobbyParams.Mode.String())},
+							lobbyParams.followReleaseFields(time.Since(followStarted))...)...)
 
 					// Observer: released from follow path, regrouping.
 					if lc := getMatchLifecycle(session); lc != nil {
@@ -326,7 +329,7 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 	} else {
 		switch action {
 		case vibinatorsGravityJoinMatch:
-			if err := p.LobbyJoinEntrants(logger, label, entrants...); err != nil {
+			if err := p.joinPartyEntrants(logger, "vibinator", label, entrants...); err != nil {
 				logger.Warn("vibinatorsGravity: join failed, continuing normally", zap.Error(err))
 			} else {
 				return nil
@@ -798,7 +801,7 @@ func (p *EvrPipeline) lobbyFindOrCreateSocial(ctx context.Context, logger *zap.L
 						zap.Error(err))
 				}
 				if err == nil && lobbyGroup != nil {
-					if reservationMatchID, found := p.findReservation(ctx, logger, ws, lobbyGroup); found {
+					if reservationMatchID, found := p.findReservation(ctx, logger, ws, lobbyGroup); found && p.reservationFits(ctx, logger, reservationMatchID, entrants) {
 						logger.Info("Found party reservation in social lobby path, joining directly",
 							zap.String("reservation_mid", reservationMatchID.String()))
 						if err := p.lobbyJoin(ctx, logger, ws, lobbyParams, reservationMatchID); err != nil {
@@ -869,7 +872,7 @@ func (p *EvrPipeline) lobbyFindOrCreateSocial(ctx context.Context, logger *zap.L
 
 								if leaderMatch != nil && leaderMatch.State.IsSocial() {
 									logger.Info("Priority join: Found party leader's social lobby", zap.String("mid", leaderMatchID.String()))
-									if err := p.LobbyJoinEntrants(logger, leaderMatch.State, entrants...); err == nil {
+									if err := p.joinPartyEntrantsLive(ctx, logger, "priority_leader", leaderMatchID, leaderMatch.State, entrants...); err == nil {
 										return nil
 									} else {
 										logger.Warn("Failed priority join to leader's lobby", zap.Error(err))
@@ -917,7 +920,7 @@ func (p *EvrPipeline) lobbyFindOrCreateSocial(ctx context.Context, logger *zap.L
 
 									if followerMatch != nil && followerMatch.State.IsSocial() {
 										logger.Info("Priority join: Leader joining follower's social lobby", zap.String("mid", memberMatchID.String()))
-										if err := p.LobbyJoinEntrants(logger, followerMatch.State, entrants...); err == nil {
+										if err := p.joinPartyEntrantsLive(ctx, logger, "priority_follower", memberMatchID, followerMatch.State, entrants...); err == nil {
 											return nil
 										} else {
 											logger.Warn("Failed priority join to follower's lobby", zap.Error(err))
@@ -952,13 +955,20 @@ func (p *EvrPipeline) lobbyFindOrCreateSocial(ctx context.Context, logger *zap.L
 			logger.Debug("Joining social lobby.")
 			p.nk.metrics.CustomCounter("lobby_join_backfill", lobbyParams.MetricsTags(), int64(lobbyParams.GetPartySize()))
 
-			if err := p.LobbyJoinEntrants(logger, l, entrants...); err != nil {
+			if err := p.joinPartyEntrants(logger, "social_search", l, entrants...); err != nil {
 				if LobbyErrorCode(err) == ServerIsFull {
 					logger.Debug("Server is full, ignoring.")
 					continue
 				}
 				if errors.Is(err, ErrPreJoinPingFailed) {
 					logger.Debug("Pre-join ping failed, skipping server.", zap.String("endpoint", l.GameServer.Endpoint.String()))
+					continue
+				}
+				// The candidate was listed and then ended (terminating or terminated)
+				// before the join reached it. That says nothing about the other
+				// candidates, so try the next one instead of ending the search (#747).
+				if LobbyErrorCode(err) == ServerDoesNotExist {
+					logger.Debug("Match no longer exists, skipping.")
 					continue
 				}
 				return fmt.Errorf("failed to join existing social lobby: %w", err)
@@ -1524,6 +1534,8 @@ func appendPartyReservationPlaceholders(logger *zap.Logger, entrants []*EvrMatch
 			PartyID:       lobbyParams.PartyID,
 			RoleAlignment: evr.TeamSocial,
 			Node:          node,
+
+			ReservationOnly: true,
 		}
 		entrants = append(entrants, placeholder)
 		logger.Debug("Added party reservation placeholder",
@@ -1543,6 +1555,7 @@ func (p *EvrPipeline) TryFollowPartyLeader(ctx context.Context, logger *zap.Logg
 	leader := lobbyGroup.GetLeader()
 	if leader == nil {
 		logger.Warn("Party leader not found, falling through to normal find")
+		params.noteFollowRelease(followReleaseNoLeader, MatchID{}, nil, 0)
 		return false
 	}
 
@@ -1562,6 +1575,7 @@ func (p *EvrPipeline) TryFollowPartyLeader(ctx context.Context, logger *zap.Logg
 	if leader.UserId == session.userID.String() {
 		logger.Debug("Party leader is this player's own (different) session, not self-following",
 			zap.String("leader_sid", leader.SessionId))
+		params.noteFollowRelease(followReleaseLeaderOwnSession, MatchID{}, nil, 0)
 		return false
 	}
 
@@ -1576,6 +1590,7 @@ func (p *EvrPipeline) TryFollowPartyLeader(ctx context.Context, logger *zap.Logg
 	// bug in parties of 3+.
 	if pr := session.pipeline.tracker.GetLocalBySessionIDStreamUserID(leaderSessionID, params.MatchmakingStream(), leaderUserID); pr != nil {
 		logger.Debug("Leader is currently matchmaking, falling through")
+		params.noteFollowRelease(followReleaseLeaderMatchmaking, MatchID{}, nil, 0)
 		return false
 	}
 
@@ -1588,12 +1603,14 @@ func (p *EvrPipeline) TryFollowPartyLeader(ctx context.Context, logger *zap.Logg
 	presence := session.pipeline.tracker.GetLocalBySessionIDStreamUserID(leaderSessionID, stream, leaderUserID)
 	if presence == nil {
 		logger.Debug("Leader is not in a match, falling through to normal find")
+		params.noteFollowRelease(followReleaseLeaderNoMatch, MatchID{}, nil, 0)
 		return false
 	}
 
 	leaderMatchID := MatchIDFromStringOrNil(presence.GetStatus())
 	if leaderMatchID.IsNil() {
 		logger.Debug("Leader has no match ID, falling through to normal find")
+		params.noteFollowRelease(followReleaseLeaderNoMatch, MatchID{}, nil, 0)
 		return false
 	}
 
@@ -1631,10 +1648,12 @@ func (p *EvrPipeline) TryFollowPartyLeader(ctx context.Context, logger *zap.Logg
 	label, err := MatchLabelByID(ctx, p.nk, leaderMatchID)
 	if err != nil {
 		logger.Warn("Failed to get leader's match label", zap.Error(err))
+		params.noteFollowRelease(followReleaseLeaderMatchUnread, leaderMatchID, nil, 0)
 		return false
 	}
 	if label == nil {
 		logger.Debug("Leader's match not found")
+		params.noteFollowRelease(followReleaseLeaderMatchUnread, leaderMatchID, nil, 0)
 		return false
 	}
 
@@ -1691,6 +1710,7 @@ func (p *EvrPipeline) TryFollowPartyLeader(ctx context.Context, logger *zap.Logg
 	if !label.IsSocial() {
 		logger.Info("Leader is in a non-social match, follow path not applicable",
 			zap.String("leader_match_mode", label.Mode.String()))
+		params.noteFollowRelease(followReleaseNonSocialMatch, leaderMatchID, label, requiredSlots)
 		return false
 	}
 	// ModeSocialPrivate is excluded: private lobbies require explicit invitation.
@@ -1698,7 +1718,21 @@ func (p *EvrPipeline) TryFollowPartyLeader(ctx context.Context, logger *zap.Logg
 	if label.Mode != evr.ModeSocialPublic {
 		logger.Debug("Leader is in a non-joinable mode for party follow",
 			zap.String("mode", label.Mode.String()))
+		params.noteFollowRelease(followReleaseNonPublicSocialMatch, leaderMatchID, label, requiredSlots)
 		return false
+	}
+
+	// Capacity pre-check: the follower alone against the leader's lobby, counted the
+	// way the join gate counts it. A refused follow exits as a failed follow does.
+	if err := checkPartyCapacity(logger, "follow", label, &EvrMatchPresence{
+		SessionID: session.id,
+		UserID:    session.userID,
+	}); err != nil {
+		params.noteFollowRelease(followReleaseCapacityRefused, leaderMatchID, label, requiredSlots)
+		if params.CurrentMatchID.IsNil() {
+			return false
+		}
+		return p.pollFollowPartyLeader(ctx, logger, session, params, lobbyGroup)
 	}
 
 	// Try to join the leader's match.
@@ -1706,6 +1740,7 @@ func (p *EvrPipeline) TryFollowPartyLeader(ctx context.Context, logger *zap.Logg
 	if err := p.lobbyJoin(ctx, logger, session, params, leaderMatchID); err != nil {
 		code := LobbyErrorCode(err)
 		logger.Debug("Failed to join leader's lobby", zap.Error(err), zap.Int("code", int(code)))
+		params.noteFollowRelease(followReleaseJoinFailed, leaderMatchID, label, requiredSlots)
 
 		if params.CurrentMatchID.IsNil() {
 			// Follower is at main menu; fall through to normal find.
@@ -1789,6 +1824,7 @@ func (p *EvrPipeline) pollFollowPartyLeader(ctx context.Context, logger *zap.Log
 		leader.UserId == session.userID.String() &&
 		leader.SessionId != session.id.String() {
 		logger.Debug("Party leader is this player's own session, not self-following in poll")
+		params.noteFollowRelease(followReleaseLeaderOwnSession, MatchID{}, nil, 0)
 		return false
 	}
 
@@ -1893,6 +1929,13 @@ func (p *EvrPipeline) pollFollowPartyLeader(ctx context.Context, logger *zap.Log
 	}
 	pollDeadline := time.Now().Add(maxPollDuration)
 
+	// What the poll last saw of the leader's match, for the budget-exhausted record.
+	var (
+		lastLeaderMatchID MatchID
+		lastLabel         *MatchLabel
+		lastRequired      int
+	)
+
 	// pollWait sleeps for one poll interval, bounded by the time remaining in
 	// the overall budget so the total wait can never overshoot maxPollDuration
 	// by a full interval. It reports done=true when the caller should stop
@@ -1903,6 +1946,9 @@ func (p *EvrPipeline) pollFollowPartyLeader(ctx context.Context, logger *zap.Log
 		remaining := time.Until(pollDeadline)
 		if remaining <= 0 {
 			logger.Debug("Poll budget exhausted; leader did not become joinable, releasing to independent matchmaking")
+			if params.followRelease == nil || params.followRelease.Reason != followReleasePollBudgetExhausted {
+				params.noteFollowRelease(followReleasePollBudgetExhausted, lastLeaderMatchID, lastLabel, lastRequired)
+			}
 			return false, true
 		}
 		wait := pollInterval
@@ -1936,6 +1982,7 @@ func (p *EvrPipeline) pollFollowPartyLeader(ctx context.Context, logger *zap.Log
 		leader := lobbyGroup.GetLeader()
 		if leader == nil {
 			logger.Warn("Party leader not found during poll")
+			params.noteFollowRelease(followReleaseNoLeader, MatchID{}, nil, 0)
 			return false
 		}
 
@@ -2009,11 +2056,13 @@ func (p *EvrPipeline) pollFollowPartyLeader(ctx context.Context, logger *zap.Log
 			}
 		}
 		requiredSlots := partySize - countInMatch
+		lastLeaderMatchID, lastLabel, lastRequired = leaderMatchID, label, requiredSlots
 
 		if !label.Open || label.OpenPlayerSlots() < requiredSlots {
 			if !label.IsSocial() {
 				nonJoinableCycles++
 				if nonJoinableCycles >= maxNonJoinableCycles {
+					params.noteFollowRelease(followReleasePollNonJoinable, leaderMatchID, label, requiredSlots)
 					return false
 				}
 			}
@@ -2032,6 +2081,7 @@ func (p *EvrPipeline) pollFollowPartyLeader(ctx context.Context, logger *zap.Log
 		if label.Mode != evr.ModeSocialPublic {
 			logger.Info("Leader is in a non-social match during poll, follow path not applicable",
 				zap.String("leader_match_mode", label.Mode.String()))
+			params.noteFollowRelease(followReleasePollNonSocialMatch, leaderMatchID, label, requiredSlots)
 			return false
 		}
 
@@ -2052,14 +2102,24 @@ func (p *EvrPipeline) pollFollowPartyLeader(ctx context.Context, logger *zap.Log
 			}
 		}
 
+		// Capacity pre-check: the follower alone, as TryFollowPartyLeader checks it.
+		// A refusal is ServerIsFull and takes the same exit as a full join below.
 		logger.Debug("Joining leader's social lobby during poll", zap.String("mid", leaderMatchID.String()))
-		if err := p.lobbyJoin(ctx, logger, session, params, leaderMatchID); err != nil {
+		err = checkPartyCapacity(logger, "follow_poll", label, &EvrMatchPresence{
+			SessionID: session.id,
+			UserID:    session.userID,
+		})
+		if err == nil {
+			err = p.lobbyJoin(ctx, logger, session, params, leaderMatchID)
+		}
+		if err != nil {
 			code := LobbyErrorCode(err)
 			if code == ServerIsFull || code == ServerIsLocked {
 				<-time.After(5 * time.Second)
 				continue
 			}
 			logger.Warn("Failed to join leader's lobby during poll", zap.Error(err))
+			params.noteFollowRelease(followReleasePollJoinFailed, leaderMatchID, label, requiredSlots)
 			return false
 		}
 		// Observer: follower joined leader's social lobby during poll.
@@ -2068,6 +2128,22 @@ func (p *EvrPipeline) pollFollowPartyLeader(ctx context.Context, logger *zap.Log
 		}
 		return true
 	}
+}
+
+// reservationFits is the reservation path's capacity pre-check. entrants[0] is the
+// joiner, checked alone against the reserved lobby as the gate counts it. A lobby
+// that cannot be loaded is not refused here; lobbyJoin reports that as it always has.
+func (p *EvrPipeline) reservationFits(ctx context.Context, logger *zap.Logger, mid MatchID, entrants []*EvrMatchPresence) bool {
+	if len(entrants) == 0 {
+		return true
+	}
+	label, err := MatchLabelByID(ctx, p.nk, mid)
+	if err != nil || label == nil {
+		logger.Warn("Failed to load reserved lobby for capacity check; joining without pre-check",
+			zap.String("mid", mid.String()), zap.Error(err))
+		return true
+	}
+	return checkPartyCapacity(logger, "reservation", label, entrants[:1]...) == nil
 }
 
 // findReservation checks whether the party leader's current match has a

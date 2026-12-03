@@ -60,11 +60,41 @@ func (e AccountDisabledError) Is(target error) bool {
 	return ok
 }
 
+// BlockedQuestVersionError refuses the login of a standalone Quest client on a nevr-runtime version the
+// operator listed in blocked_quest_versions. Its message is what the player is shown.
+type BlockedQuestVersionError struct {
+	message string
+}
+
+func (e BlockedQuestVersionError) Error() string {
+	return e.message
+}
+
 type NewLocationError struct {
 	guildName   string
 	code        string
 	botUsername string
 	useDMs      bool
+}
+
+// newLocationCheckNotRequired reports whether the new-location check is skipped for this login: the
+// IP is already authorized, or the session proved its identity out of band. A session is
+// authenticated when its websocket carried a valid token (session.userID is set by socket_ws.go) or
+// when the login websocket itself was authenticated (params.IsWebsocketAuthenticated, set by
+// NewSessionWS). Such a session has nothing further to prove by location, so a new IP does not
+// refuse it. An unauthenticated login from a new IP returns false and is still checked.
+//
+// The skip for an authenticated session from a new IP is logged at Info. logger must already carry
+// the xpid, as loginRequest arranges.
+func newLocationCheckNotRequired(logger *zap.Logger, session *sessionWS, params *SessionParameters, ipAuthorized bool) bool {
+	if ipAuthorized {
+		return true
+	}
+	if !params.IsWebsocketAuthenticated && session.userID.IsNil() {
+		return false
+	}
+	logger.Info("Skipped new-location check: session authenticated by token", zap.String("reason", "token_authenticated"))
+	return true
 }
 
 // ipVerificationLocationError picks how to tell a player their IP is
@@ -122,10 +152,13 @@ func (p *EvrPipeline) loginRequest(ctx context.Context, logger *zap.Logger, sess
 	}
 
 	if s := ServiceSettings(); s.DisableLoginMessage != "" {
+		// The login is blocked: send the failure and stop. Without this return the handler went on to
+		// log the player in and send LoginSuccess after the failure.
 		if err := session.SendEvrUnrequire(evr.NewLoginFailure(request.XPID, "System is Temporarily Unavailable:\n"+s.DisableLoginMessage)); err != nil {
 			// If there's an error, prefix it with the XPID
 			return fmt.Errorf("failed to send LoginFailure: %w", err)
 		}
+		return nil
 	}
 
 	if request.Payload.IsEmpty() {
@@ -230,6 +263,8 @@ func (p *EvrPipeline) loginRequest(ctx context.Context, logger *zap.Logger, sess
 //   - SystemInfo strings/ints via addSystemInfoMetricTags (allow-list + buckets)
 //   - device_type / build_version via params.MetricsTags() (bounded at that source)
 //   - build_number / app_id / publisher_lock via their allow-lists
+//   - nevr_version, the nevr-runtime version the client declared (per-player cap, then
+//     nevrVersionLabels: a process-wide cap on distinct versions, the rest metricTagOther)
 //
 // Note: on login_success, headset_type (from addSystemInfoMetricTags) always equals
 // device_type (from MetricsTags), and build_number always equals build_version, since
@@ -256,7 +291,14 @@ func buildLoginSuccessMetricTags(params *SessionParameters, limiter *systemFinge
 	tags["build_number"] = boundBuildNumberTag(params.loginPayload.BuildNumber)
 	tags["app_id"] = boundAppIDTag(params.loginPayload.AppId)
 	tags["publisher_lock"] = publisherLockAllowlist.normalize(params.loginPayload.PublisherLock)
+	// The fingerprint hashes the normalized version, so the per-player cap sees every distinct one. The
+	// process-wide label cap is applied after it, and only to a login the cap let through: an account
+	// cycling versions has collapsed to metricTagOther by then and takes no slot from anyone else.
+	tags[nevrVersionTag] = normalizeNevrVersion(params.nevrIdentity())
 	boundSystemsPerPlayer(limiter, tags, params.UserID())
+	if tags[nevrVersionTag] != metricTagOther {
+		tags[nevrVersionTag] = nevrVersionLabels.label(params.nevrIdentity())
+	}
 	return tags
 }
 
@@ -342,6 +384,18 @@ func (p *EvrPipeline) processLoginRequest(ctx context.Context, logger *zap.Logge
 		return err
 	}
 
+	// Refuse a listed Quest version here, before authorizeSession records login history or emits
+	// EventUserAuthenticated. The permissions lookup runs only for a login that matches the list.
+	if err = blockedQuestVersionRefusal(logger, ServiceSettings(), params.xpID.Token(), session.clientIP, params.profile.ID(), params.BuildNumber(), params.NevrRuntimeVersion(), func() (bool, error) {
+		perms, err := ResolveUserPermissions(ctx, p.db, params.profile.ID())
+		if err != nil {
+			return false, err
+		}
+		return perms.IsGlobalOperator || perms.IsGlobalDeveloper, nil
+	}); err != nil {
+		return err
+	}
+
 	if params.profile, err = EVRProfileLoad(ctx, p.nk, params.profile.ID()); err != nil {
 		return fmt.Errorf("failed to get account: %w", err)
 	}
@@ -355,6 +409,50 @@ func (p *EvrPipeline) processLoginRequest(ctx context.Context, logger *zap.Logge
 	}
 
 	return nil
+}
+
+// blockedQuestVersionRefusal decides whether blocked_quest_versions refuses a login. It returns the
+// BlockedQuestVersionError to send the player, or nil to admit the login.
+//
+// Only a standalone Quest login (buildversion == StandaloneBuildNumber) whose nevr_identity.version is listed
+// is refused, with a leading "v" ignored on both sides. PCVR clients are never refused. exempt runs only for a
+// listed login and reports whether the account is a Global Operator or Global Developer. A lookup error refuses
+// the login, because the exemption cannot be proven.
+//
+// The version is declared by the client, so this stops a client that reports the blocked version honestly. It
+// is not an access control.
+func blockedQuestVersionRefusal(logger *zap.Logger, settings *ServiceSettingsData, xpid, clientIP, uid string, buildNumber evr.BuildNumber, nevrVersion string, exempt func() (bool, error)) error {
+	version := strings.TrimPrefix(nevrVersion, "v")
+	if version == "" || buildNumber != evr.StandaloneBuildNumber {
+		return nil
+	}
+	listed := slices.ContainsFunc(settings.BlockedQuestVersions, func(v string) bool {
+		return strings.TrimPrefix(v, "v") == version
+	})
+	if !listed {
+		return nil
+	}
+
+	isExempt, err := exempt()
+	if err != nil {
+		return fmt.Errorf("failed to resolve user permissions: %w", err)
+	}
+	if isExempt {
+		return nil
+	}
+
+	logger.Info("Rejected login: blocked Quest version",
+		zap.String("xpid", xpid),
+		zap.String("client_ip", clientIP),
+		zap.String("uid", uid),
+		zap.String("nevr_version", nevrVersion),
+	)
+
+	message := settings.BlockedQuestVersionsMessage
+	if message == "" {
+		message = "This game version is blocked on this server."
+	}
+	return BlockedQuestVersionError{message: message}
 }
 
 // authenticateSession handles the authentication of the login connection.
@@ -571,8 +669,8 @@ func (p *EvrPipeline) authorizeSession(ctx context.Context, logger *zap.Logger, 
 		return fmt.Errorf("failed to load login history: %w", err)
 	}
 
-	// Require IP verification, if the session is not authenticated.
-	if !params.IsWebsocketAuthenticated && !loginHistory.IsAuthorizedIP(session.clientIP) {
+	// Require IP verification, unless the IP is authorized or the session was authenticated (see newLocationCheckNotRequired).
+	if !newLocationCheckNotRequired(logger, session, params, loginHistory.IsAuthorizedIP(session.clientIP)) {
 
 		// IP is not authorized. Add a pending authorization entry.
 		//
@@ -649,6 +747,11 @@ func (p *EvrPipeline) authorizeSession(ctx context.Context, logger *zap.Logger, 
 
 	params.ignoreSuspensionsOfAltAccounts = loginHistory.IgnoreSuspensionsOfAltAccounts
 
+	// Decide now, from the history as stored: Update below overwrites it. The count is emitted just
+	// before SendEvent, after the last rejection, because the history is only saved once the login is
+	// accepted and a rejected login that retries would otherwise be counted on every attempt.
+	nevrVersionFirstSeen := nevrVersionFirstSeenToday(loginHistory, normalizeNevrVersion(nevrLoginIdentity(params.loginPayload)), time.Now())
+
 	// Ensure the current login entry is in history so alt search includes it.
 	loginHistory.Update(params.xpID, session.clientIP, params.loginPayload, params.IsWebsocketAuthenticated)
 	if _, err := loginHistory.UpdateAlternates(ctx, p.runtimeLogger, p.nk); err != nil {
@@ -712,12 +815,16 @@ func (p *EvrPipeline) authorizeSession(ctx context.Context, logger *zap.Logger, 
 		return fmt.Errorf("failed to load enforcement journals: %w", err)
 	}
 	inheritanceMap := p.guildGroupRegistry.InheritanceByParentGroupID()
-	if params.gameModeSuspensionsByGroupID, err = CheckEnforcementSuspensions(journals, inheritanceMap); err != nil {
+	if params.gameModeSuspensionsByGroupID, err = CheckEnforcementSuspensions(journals, inheritanceMap, p.guildGroupRegistry.InheritanceFilters()); err != nil {
 		metricsTags["error"] = "failed_check_suspensions"
 		return fmt.Errorf("failed to check suspensions: %w", err)
 	}
 
 	metricsTags["error"] = "nil"
+
+	if nevrVersionFirstSeen {
+		emitNevrVersionFirstSeen(logger, p.nk.metrics, nevrVersionLabels, params.profile.ID(), params.loginPayload, time.Now())
+	}
 
 	SendEvent(ctx, p.nk, &EventUserAuthenticated{
 		UserID:                   params.profile.ID(),
@@ -858,10 +965,32 @@ func (p *EvrPipeline) initializeSession(ctx context.Context, logger *zap.Logger,
 	}
 
 	if len(params.guildGroups) == 0 {
-		// User is not in any groups
+		// A user in no guild at all (a new /device account outside every
+		// EchoVRCE-enabled Discord server) lands in the default guild group
+		// rather than being refused (#749).
+		params.guildGroups, err = ensureDefaultGuildMembership(ctx, logger, p.nk, p.guildGroupRegistry, params.profile.ID(), params.guildGroups)
+		if err != nil {
+			logger.Warn("Could not add user to the default guild group", zap.String("uid", params.profile.ID()), zap.Error(err))
+		}
+	}
+
+	if serviceSettings.SyncGuildMembersWithoutIntent() {
+		params.guildGroups, err = syncGuildMembersAndReloadGroups(ctx, logger, params.profile.DiscordID(), params.guildGroups, true, p.discordCache.syncMember, func() (map[string]*GuildGroup, error) {
+			return GuildUserGroupsList(ctx, p.nk, p.guildGroupRegistry, params.profile.ID())
+		})
+		if err != nil {
+			return fmt.Errorf("failed to reload guild groups after role sync: %w", err)
+		}
+	}
+
+	if len(params.guildGroups) == 0 {
+		// User is not in any groups, and the default group could not be joined.
 		metricsTags["error"] = "user_not_in_any_groups"
-		guildID := p.discordCache.GroupIDToGuildID(params.profile.ActiveGroupID)
-		p.discordCache.QueueSyncMember(guildID, params.profile.DiscordID(), true)
+		// A profile with no active group resolves to no guild; syncing an
+		// unresolvable guild only produces "guild group not found".
+		if guildID := p.discordCache.GroupIDToGuildID(params.profile.ActiveGroupID); isSyncableGuildID(guildID) {
+			p.discordCache.QueueSyncMember(guildID, params.profile.DiscordID(), true)
+		}
 
 		return fmt.Errorf("user is not in any groups, try again in 30 seconds")
 	}
@@ -1019,28 +1148,11 @@ func (p *EvrPipeline) initializeSession(ctx context.Context, logger *zap.Logger,
 		logger.Warn("Failed to check display name owner", zap.Any("display_names", displayNames), zap.Error(err))
 	} else {
 		// Prune the in-game names that are owned by someone else.
-		for _, dn := range params.profile.DisplayNamesByGroupID() {
-			if ownerIDs, ok := ownerMap[dn]; ok && !slices.Contains(ownerIDs, params.profile.ID()) {
-				// This display name is owned by someone else.
-				displayNamesOwnedByOthers = append(displayNamesOwnedByOthers, dn)
-				for gID, gn := range params.profile.DisplayNamesByGroupID() {
-					if strings.EqualFold(gn, dn) {
-						// This display name is owned by someone else.
-						params.profile.DeleteGroupDisplayName(gID)
-						if serviceSettings.DisplayNameInUseNotifications {
-							// Notify the player that this display name is in use.
-							ownerDiscordID := p.discordCache.UserIDToDiscordID(ownerIDs[0])
-							go func(displayName string) {
-								if err := p.discordCache.SendDisplayNameInUseNotification(ctx, notifyDiscordID, ownerDiscordID, displayName, notifyUsername); err != nil {
-									if IsDiscordErrorCode(err, discordgo.ErrCodeCannotSendMessagesToThisUser) {
-										logger.Warn("Failed to send display name in use notification", zap.Error(err))
-									}
-								}
-							}(dn)
-						}
-					}
-				}
-			}
+		var notices []displayNameNotice
+		displayNamesOwnedByOthers, notices = pruneDisplayNamesOwnedByOthers(params.profile, displayNameHistory, ownerMap, serviceSettings.DisplayNameInUseNotifications, time.Now())
+		if len(notices) > 0 {
+			player := displayNameNoticePlayer{UserID: params.profile.ID(), DiscordID: notifyDiscordID, Username: notifyUsername}
+			go sendDisplayNameNotices(ctx, logger, p.discordCache.displayNameNoticeDeps(), player, notices)
 		}
 	}
 
@@ -1291,7 +1403,7 @@ func (p *EvrPipeline) channelInfoRequest(ctx context.Context, logger *zap.Logger
 			ChannelUuid:  strings.ToUpper(g.ID().String()),
 			Name:         g.Name(),
 			Description:  g.Description(),
-			Rules:        g.Description() + "\n" + g.State.RulesText,
+			Rules:        guildRulesLine(g.Description(), g.State.RulesText),
 			RulesVersion: 1,
 			Link:         fmt.Sprintf("https://discord.gg/channel/%s", g.GuildID),
 			Priority:     uint64(i),
@@ -1341,15 +1453,9 @@ func (p *EvrPipeline) loggedInUserProfileRequest(ctx context.Context, logger *za
 
 	if params.earlyQuitConfig != nil {
 		if cfg := params.earlyQuitConfig.Load(); cfg != nil {
-			// Populate all 6 binary profile fields
-			clientProfile.EarlyQuitFeatures = evr.EarlyQuitFeatures{
-				PenaltyTimestamp:    cfg.PenaltyTimestamp,
-				NumEarlyQuits:       int(cfg.NumEarlyQuits),
-				NumSteadyMatches:    int(cfg.NumSteadyMatches),
-				NumSteadyEarlyQuits: int(cfg.NumSteadyEarlyQuits),
-				PenaltyLevel:        int(cfg.PenaltyLevel),
-				SteadyPlayerLevel:   int(cfg.SteadyPlayerLevel),
-			}
+			// Populate all 6 binary profile fields. penaltyts is the stamp; the lockout expiry follows in the
+			// update sent after the profile, because the client's login path passes no expiry.
+			clientProfile.EarlyQuitFeatures = loginEarlyQuitFeatures(userID, cfg, time.Now())
 			// The client reads its early quit state from the server profile (evr.ServerProfile
 			// EarlyQuitFeatures); this copy is the one sent at login, after the stored one was written.
 			eq := clientProfile.EarlyQuitFeatures
@@ -1373,11 +1479,14 @@ func (p *EvrPipeline) loggedInUserProfileRequest(ctx context.Context, logger *za
 	// Send early quit config and feature flags on login (unless penalty system is disabled or silent mode is enabled)
 	ss := ServiceSettings()
 	if p.earlyQuitMessageTrigger != nil && ss != nil && ss.Matchmaking.EnableEarlyQuitPenalty && !ss.Matchmaking.SilentEarlyQuitSystem {
-		if err := p.earlyQuitMessageTrigger.SendEarlyQuitConfigOnLogin(ctx, session); err != nil {
-			logger.Warn("Failed to send early quit config on login", zap.Error(err))
+		state := NewEarlyQuitPlayerState()
+		if params.earlyQuitConfig != nil {
+			if cfg := params.earlyQuitConfig.Load(); cfg != nil {
+				state = cfg
+			}
 		}
-		if err := p.earlyQuitMessageTrigger.SendFeatureFlagsOnLogin(ctx, session); err != nil {
-			logger.Warn("Failed to send early quit feature flags on login", zap.Error(err))
+		if err := p.earlyQuitMessageTrigger.SendEarlyQuitOnLogin(ctx, session, state); err != nil {
+			logger.Warn("Failed to send early quit messages on login", zap.Error(err))
 		}
 	}
 
@@ -1494,7 +1603,7 @@ func (p *EvrPipeline) handleClientProfileUpdate(ctx context.Context, logger *zap
 	// One transaction per attempt: account metadata, profile storage write and
 	// ServerProfile cache delete, via nk.MultiUpdate (evr_account.go). See the
 	// community-values write above for why the two are not merged into one.
-	updated, err := persistClientProfileUpdate(ctx, p.nk, userID, profile, update)
+	updated, err := persistClientProfileUpdate(ctx, logger, p.nk, userID, profile, update)
 	if err != nil {
 		return fmt.Errorf("failed to update account profile: %w", err)
 	}
@@ -1522,6 +1631,10 @@ func applyClientProfileUpdate(profile *EVRProfile, update evr.ClientProfile) {
 	profile.CustomizationPOIs = update.Customization
 }
 
+// clientProfileUpdateLogMessage is the message of the one INFO record every
+// client profile update writes in persistClientProfileUpdate.
+const clientProfileUpdateLogMessage = "Client profile update"
+
 // persistClientProfileUpdate applies update to profile and writes it, retrying
 // on a storage version conflict by reloading the stored profile and re-applying
 // the same update.
@@ -1530,13 +1643,71 @@ func applyClientProfileUpdate(profile *EVRProfile, update evr.ClientProfile) {
 // same key (the equip paths in evr_runtime_event_remotelogset.go and
 // evr_pipeline_gameserver_loadout.go write it around the same moments) dropped
 // the client's update, including a cleared new_unlocks, and nothing logged it.
-func persistClientProfileUpdate(ctx context.Context, nk runtime.NakamaModule, userID string, profile *EVRProfile, update evr.ClientProfile) (*EVRProfile, error) {
+//
+// This is the only path a client's new_unlocks reaches storage, so it is where
+// every update is logged: one INFO record per call, whatever the outcome. The
+// before count is taken from the profile the replace last ran against, so after
+// a conflict it is the reloaded list's, not the handler's stale copy's.
+func persistClientProfileUpdate(ctx context.Context, logger *zap.Logger, nk runtime.NakamaModule, userID string, profile *EVRProfile, update evr.ClientProfile) (*EVRProfile, error) {
+	var storedBefore []int64
 	apply := func(p *EVRProfile) error {
+		storedBefore = append([]int64(nil), p.NewUnlocks...)
 		applyClientProfileUpdate(p, update)
 		return nil
 	}
-	applyClientProfileUpdate(profile, update)
-	return evrProfileUpdateWithRetry(ctx, nk, userID, profile, apply)
+	_ = apply(profile) // cannot fail: it only copies fields, and the log below must run either way
+	updated, err := evrProfileUpdateWithRetry(ctx, nk, userID, profile, apply)
+
+	clearVersion := uint64(0)
+	if update.Customization != nil {
+		clearVersion = update.Customization.ClearNewUnlocksVersion
+	}
+	added, removed := newUnlocksDiff(storedBefore, update.NewUnlocks)
+	outcome := "persisted"
+	if err != nil {
+		outcome = "not_persisted"
+	}
+	fields := []zap.Field{
+		zap.String("user_id", userID),
+		zap.String("operation", "UpdateClientProfile"),
+		zap.Int("new_unlocks_sent", len(update.NewUnlocks)),
+		zap.Int("new_unlocks_stored_before", len(storedBefore)),
+		zap.Uint64("clear_new_unlocks_version", clearVersion),
+		zap.Int64s("new_unlocks_added", added),
+		zap.Int64s("new_unlocks_removed", removed),
+		zap.String("outcome", outcome),
+	}
+	if err != nil {
+		fields = append(fields, zap.Error(err))
+	}
+	logger.Info(clientProfileUpdateLogMessage, fields...)
+
+	return updated, err
+}
+
+// newUnlocksDiff returns the values in sent that are not in stored (added) and
+// the values in stored that are not in sent (removed), each in the order they
+// appear in its own list. A value present in both is in neither.
+func newUnlocksDiff(stored, sent []int64) (added, removed []int64) {
+	storedSet := make(map[int64]struct{}, len(stored))
+	for _, v := range stored {
+		storedSet[v] = struct{}{}
+	}
+	sentSet := make(map[int64]struct{}, len(sent))
+	for _, v := range sent {
+		sentSet[v] = struct{}{}
+	}
+	for _, v := range sent {
+		if _, ok := storedSet[v]; !ok {
+			added = append(added, v)
+		}
+	}
+	for _, v := range stored {
+		if _, ok := sentSet[v]; !ok {
+			removed = append(removed, v)
+		}
+	}
+	return added, removed
 }
 
 // removeTriggeredPlayers filters out EvrIds that are in the triggered set.
@@ -1630,32 +1801,54 @@ func (p *EvrPipeline) applyGhostSpamSuspension(
 	logger *zap.Logger,
 	targetUserID, operatorUserID, operatorDiscordID, groupID, note string,
 ) {
+	applyGhostSpamSuspension(ctx, logger, p.nk, p.sessionRegistry, p.appBot, targetUserID, operatorUserID, operatorDiscordID, groupID, note)
+}
+
+// applyGhostSpamSuspension is the body of EvrPipeline.applyGhostSpamSuspension
+// with its dependencies passed in, so a test can supply fakes for them.
+func applyGhostSpamSuspension(
+	ctx context.Context,
+	logger *zap.Logger,
+	nk runtime.NakamaModule,
+	sessionRegistry SessionRegistry,
+	appBot *DiscordAppBot,
+	targetUserID, operatorUserID, operatorDiscordID, groupID, note string,
+) {
 	journal := NewGuildEnforcementJournal(targetUserID)
-	if err := StorableRead(ctx, p.nk, targetUserID, journal, false); err != nil {
+	if err := StorableRead(ctx, nk, targetUserID, journal, false); err != nil {
 		logger.Error("Failed to read enforcement journal for ghost spam suspension",
 			zap.String("target_user_id", targetUserID),
 			zap.Error(err))
 		// Continue with empty journal
 	}
 
-	journal.AddRecord(groupID, operatorUserID, operatorDiscordID,
+	record := journal.AddRecord(groupID, operatorUserID, operatorDiscordID,
 		"Automated suspension: repeated ghost spam", note,
 		false, false, GhostSuspendDuration)
 
-	if err := SyncJournalAndProfileWithRetry(ctx, p.nk, targetUserID, journal); err != nil {
+	if err := SyncJournalAndProfileWithRetry(ctx, nk, targetUserID, journal); err != nil {
 		logger.Error("Failed to save ghost spam suspension",
 			zap.String("target_user_id", targetUserID),
 			zap.Error(err))
 		return
 	}
 
-	EnforceGuildSuspension(ctx, logger, p.nk, p.sessionRegistry, targetUserID, []string{groupID})
+	EnforceGuildSuspension(ctx, logger, nk, sessionRegistry, targetUserID, []string{groupID})
 
-	if _, err := p.appBot.LogAuditMessage(ctx, groupID,
+	auditMsg, err := appBot.LogAuditMessage(ctx, groupID,
 		fmt.Sprintf("🚫 **Auto-suspend (1h)**: Enforcer <@%s> ghost-spammed player `%s` — %s",
-			operatorDiscordID, targetUserID, note), false); err != nil {
+			operatorDiscordID, targetUserID, note), false)
+	if err != nil {
 		logger.Warn("Failed to log ghost spam suspension audit", zap.Error(err))
 	}
+
+	// Tell the guilds that inherit this suspension (#818), after the source
+	// guild's own audit line, skipping the channel that line went to.
+	var postedChannelIDs []string
+	if auditMsg != nil && auditMsg.ChannelID != "" {
+		postedChannelIDs = append(postedChannelIDs, auditMsg.ChannelID)
+	}
+	appBot.notifyInheritingGuilds(ctx, logger, appBot.guildGroupRegistry.Get(groupID), record, targetUserID, "", postedChannelIDs)
 }
 
 // applyMuteSpamKick kicks the target from their match (no suspension, no disconnect)

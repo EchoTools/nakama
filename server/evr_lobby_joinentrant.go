@@ -10,6 +10,7 @@ import (
 
 	rtapi "buf.build/gen/go/echotools/nevr-api/protocolbuffers/go/gameservice/v1"
 	"github.com/bwmarrin/discordgo"
+	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/api"
 	"github.com/heroiclabs/nakama/v3/server/evr"
 	"go.uber.org/zap"
@@ -123,6 +124,59 @@ func heldReservationFor(label *MatchLabel, userID string) *PlayerInfo {
 	return nil
 }
 
+// partyJoinSkippedMsg is the Info record for a party join the capacity pre-check
+// refused. Its fields are the gate's own numbers, so the skip can be checked
+// against the gate's refusal.
+const partyJoinSkippedMsg = "party join skipped: insufficient capacity"
+
+// checkPartyCapacity refuses a join the gate would refuse as lobby_full, before
+// the join is attempted. It logs the skip at Info with the numbers the decision
+// was made from. path names the call site (priority_leader, reservation, follow,
+// ...). A nil label or no entrants passes; the join path reports those itself.
+func checkPartyCapacity(logger *zap.Logger, path string, label *MatchLabel, entrants ...*EvrMatchPresence) error {
+	// A nil entrants[0] fits (CanSeatEntrants), so the log below never sees one.
+	if label == nil || len(entrants) == 0 || label.CanSeatEntrants(entrants...) {
+		return nil
+	}
+	c := label.countSeats(entrants...)
+	logger.Info(partyJoinSkippedMsg,
+		zap.String("path", path),
+		zap.String("mid", label.ID.String()),
+		zap.Int("party_size", len(entrants)),
+		zap.Int("open_slots", label.OpenSlots()),
+		zap.Int("reservation_count", label.ReservationCount),
+		zap.Bool("held_reservation", c.heldReservation),
+		zap.Int("seated_entrants", c.seatedEntrants),
+		zap.Int("needed_seats", c.need),
+	)
+	return NewLobbyErrorf(ServerIsFull, "party of %d does not fit in lobby %s", len(entrants), label.ID.String())
+}
+
+// joinPartyEntrants is LobbyJoinEntrants for a party join. It runs checkPartyCapacity
+// first, so an undersized lobby is skipped before the join is sent.
+func (p *EvrPipeline) joinPartyEntrants(logger *zap.Logger, path string, label *MatchLabel, entrants ...*EvrMatchPresence) error {
+	if err := checkPartyCapacity(logger, path, label, entrants...); err != nil {
+		return err
+	}
+	return p.LobbyJoinEntrants(logger, label, entrants...)
+}
+
+// joinPartyEntrantsLive is joinPartyEntrants against the live label. The priority
+// paths hold a label that may come from the find's list snapshot, and a stale full
+// snapshot would skip the very lobby the party should join, so the label is
+// re-read with MatchLabelByID before the pre-check. If it cannot be re-read the
+// pre-check is skipped and the join attempted, as the other sites do on a load
+// error: the gate still decides.
+func (p *EvrPipeline) joinPartyEntrantsLive(ctx context.Context, logger *zap.Logger, path string, mid MatchID, label *MatchLabel, entrants ...*EvrMatchPresence) error {
+	live, err := MatchLabelByID(ctx, p.nk, mid)
+	if err != nil || live == nil {
+		logger.Warn("Failed to refresh lobby label for capacity check; joining without pre-check",
+			zap.String("path", path), zap.String("mid", mid.String()), zap.Error(err))
+		return p.LobbyJoinEntrants(logger, label, entrants...)
+	}
+	return p.joinPartyEntrants(logger, path, live, entrants...)
+}
+
 func (p *EvrPipeline) LobbyJoinEntrants(logger *zap.Logger, label *MatchLabel, presences ...*EvrMatchPresence) error {
 	if len(presences) == 0 {
 		return ErrNoPresences
@@ -149,6 +203,18 @@ func (p *EvrPipeline) LobbyJoinEntrants(logger *zap.Logger, label *MatchLabel, p
 	return LobbyJoinEntrants(logger, p.nk.matchRegistry, p.nk.tracker, session, serverSession, label, presences...)
 }
 func LobbyJoinEntrants(logger *zap.Logger, matchRegistry MatchRegistry, tracker Tracker, session Session, serverSession Session, label *MatchLabel, entrants ...*EvrMatchPresence) error {
+	return lobbyJoinEntrants(logger, matchRegistry, tracker, session, serverSession, label, false, entrants...)
+}
+
+// lobbyJoinEntrantsFromBackfill is LobbyJoinEntrants for a backfill placement. A backfill cycle re-offers
+// tickets whose entrants may already hold a seat in the match, so while such a seat's join marker is pending
+// the placement's sends are held. No other caller is held: a party follow that is answered with the kept
+// success must still be answered.
+func lobbyJoinEntrantsFromBackfill(logger *zap.Logger, matchRegistry MatchRegistry, tracker Tracker, session Session, serverSession Session, label *MatchLabel, entrants ...*EvrMatchPresence) error {
+	return lobbyJoinEntrants(logger, matchRegistry, tracker, session, serverSession, label, true, entrants...)
+}
+
+func lobbyJoinEntrants(logger *zap.Logger, matchRegistry MatchRegistry, tracker Tracker, session Session, serverSession Session, label *MatchLabel, fromBackfill bool, entrants ...*EvrMatchPresence) error {
 	if session == nil || serverSession == nil {
 		return ErrSessionNotFound
 	}
@@ -183,6 +249,17 @@ func LobbyJoinEntrants(logger *zap.Logger, matchRegistry MatchRegistry, tracker 
 	var found, allowed, isNew bool
 	var reason string
 	var labelStr string
+
+	// Only a backfill placement holds, so only it reads the marker. It holds before the attempt, not after:
+	// an attempt the match grants hands out a new entrant id and restarts the marker deadline, and with no
+	// success sent for that id the game client would connect on the first success's entrant id, which the
+	// match no longer holds. Holding here leaves the first join, and the success the client is acting on,
+	// exactly as they were.
+	if fromBackfill {
+		if age, pending := pendingJoinMarkerAge(matchRegistry, label.ID.UUID, e.SessionID); pending {
+			return &joinHeldForMarkerError{markerAge: age}
+		}
+	}
 
 	// Trigger MatchJoinAttempt
 	found, allowed, isNew, reason, labelStr, _ = matchRegistry.JoinAttempt(sessionCtx, label.ID.UUID, label.ID.Node, e.UserID, e.SessionID, e.Username, e.SessionExpiry, nil, e.ClientIP, e.ClientPort, label.ID.Node, metadata)
@@ -427,6 +504,28 @@ func LobbyJoinEntrants(logger *zap.Logger, matchRegistry MatchRegistry, tracker 
 	return nil
 }
 
+// pendingJoinMarkerAge reports how long ago the join attempt for sessionID was accepted by match mid, if
+// the match still holds that join's marker: the game client has not yet connected to the game server.
+// A registry that cannot say reports nothing pending.
+func pendingJoinMarkerAge(matchRegistry MatchRegistry, mid uuid.UUID, sessionID uuid.UUID) (time.Duration, bool) {
+	ager, ok := matchRegistry.(joinMarkerAger)
+	if !ok {
+		return 0, false
+	}
+	return ager.JoinMarkerAge(mid, sessionID)
+}
+
+// joinHeldForMarkerError is returned for a backfill placement that was not attempted because the entrant's
+// join marker in the match is still pending: the game client is still loading on the success it already
+// holds, and nothing was sent. It is not a failure and not a placement; the caller reports it as neither.
+type joinHeldForMarkerError struct {
+	markerAge time.Duration // how far into the join deadline the game client is
+}
+
+func (e *joinHeldForMarkerError) Error() string {
+	return fmt.Sprintf("join marker pending for %s; placement held", e.markerAge)
+}
+
 // lobbyAuthorize checks if the user is allowed to join the lobby based on various criteria such as guild membership, suspensions, and account age.
 // accountTooNew reports whether an account created at createdAt is younger than
 // minDays, and its age in whole days for the rejection message.
@@ -474,6 +573,15 @@ func (p *EvrPipeline) lobbyAuthorize(ctx context.Context, logger *zap.Logger, se
 	if !ok {
 		return errors.New("failed to get session parameters")
 	}
+	if ServiceSettings().SyncGuildMembersWithoutIntent() {
+		guildGroups, err := syncGuildMembersAndReloadGroups(ctx, logger, params.profile.DiscordID(), params.guildGroups, false, p.discordCache.syncMember, func() (map[string]*GuildGroup, error) {
+			return GuildUserGroupsList(ctx, p.nk, p.guildGroupRegistry, params.profile.ID())
+		})
+		if err != nil {
+			return fmt.Errorf("failed to reload guild groups after role sync: %w", err)
+		}
+		params.guildGroups = guildGroups
+	}
 
 	gg := p.guildGroupRegistry.Get(groupID)
 	if gg == nil {
@@ -515,7 +623,7 @@ func (p *EvrPipeline) lobbyAuthorize(ctx context.Context, logger *zap.Logger, se
 		p.logger.Error("failed to re-read enforcement journals at join time; denying join", zap.String("user_id", userID), zap.Error(freshJournalErr))
 		return fmt.Errorf("failed to re-read enforcement journals: %w", freshJournalErr)
 	}
-	freshEnforcements, freshErr := CheckEnforcementSuspensions(freshJournals, p.guildGroupRegistry.InheritanceByParentGroupID())
+	freshEnforcements, freshErr := CheckEnforcementSuspensions(freshJournals, p.guildGroupRegistry.InheritanceByParentGroupID(), p.guildGroupRegistry.InheritanceFilters())
 	if freshErr != nil {
 		p.logger.Error("failed to check fresh enforcement suspensions at join time; denying join", zap.String("user_id", userID), zap.Error(freshErr))
 		return fmt.Errorf("failed to check enforcement suspensions: %w", freshErr)
@@ -524,7 +632,7 @@ func (p *EvrPipeline) lobbyAuthorize(ctx context.Context, logger *zap.Logger, se
 	// The merged result keeps one record per (group, mode): whichever expires
 	// last, the player's or an alt's. The alt settings below discard alt records,
 	// and must not discard the player's own suspension along with them.
-	freshOwnEnforcements, freshOwnErr := CheckOwnEnforcementSuspensions(userID, freshJournals, p.guildGroupRegistry.InheritanceByParentGroupID())
+	freshOwnEnforcements, freshOwnErr := CheckOwnEnforcementSuspensions(userID, freshJournals, p.guildGroupRegistry.InheritanceByParentGroupID(), p.guildGroupRegistry.InheritanceFilters())
 	if freshOwnErr != nil {
 		p.logger.Error("failed to check own enforcement suspensions at join time; denying join", zap.String("user_id", userID), zap.Error(freshOwnErr))
 		return fmt.Errorf("failed to check enforcement suspensions: %w", freshOwnErr)
