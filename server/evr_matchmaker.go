@@ -62,6 +62,7 @@ type SkillBasedMatchmaker struct {
 
 type StarvingTicket struct {
 	Ticket         string
+	GroupID        string    // Guild the ticket queued in; scopes pruning to that guild's pass
 	FirstStarvedAt time.Time // When this ticket first became starving
 }
 
