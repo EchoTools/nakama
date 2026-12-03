@@ -347,24 +347,55 @@ func (c *CloudflareRanges) warnNoList() {
 		return
 	}
 	if c.lastNoListWarn.CompareAndSwap(last, now) {
-		c.logger.Warn("No Cloudflare IP range list is available; CF-Connecting-IP is not trusted from any peer until a download succeeds")
+		c.logger.Warn("No Cloudflare IP range list is available; blocking mode trusts CF-Connecting-IP from no peer until a download succeeds")
 	}
 }
 
 const (
 	// cfHeaderWarnInterval is the window in which log/warn mode logs one WARN per peer.
 	cfHeaderWarnInterval = time.Hour
-	// cfHeaderWarnMaxPeers caps the distinct peers logged in one window.
+	// cfHeaderWarnMaxPeers caps the distinct peers logged in one window. A flood from
+	// many addresses fills it, and the rest are counted, so the log grows by at most
+	// this many lines per interval.
 	cfHeaderWarnMaxPeers = 256
 )
 
-// cfHeaderWarnLimiter bounds the log/warn-mode WARN (stub: unbounded).
-type cfHeaderWarnLimiter struct{}
+// cloudflareHeaderWarns bounds the log/warn-mode WARN for the whole process.
+var cloudflareHeaderWarns = newCFHeaderWarnLimiter()
+
+// cfHeaderWarnLimiter bounds the log/warn-mode WARN: one line per peer per window,
+// and at most cfHeaderWarnMaxPeers peers per window. Every other call is counted.
+type cfHeaderWarnLimiter struct {
+	mu         sync.Mutex
+	windowEnd  time.Time
+	seen       map[string]struct{}
+	suppressed int
+}
 
 func newCFHeaderWarnLimiter() *cfHeaderWarnLimiter { return &cfHeaderWarnLimiter{} }
 
-// allow reports whether a WARN for peer may be logged at now (stub: always).
-func (l *cfHeaderWarnLimiter) allow(peer string, now time.Time) (bool, int) { return true, 0 }
+// allow reports whether a WARN for peer may be logged at now. On the first call of
+// a new window it also returns how many calls the window before suppressed.
+func (l *cfHeaderWarnLimiter) allow(peer string, now time.Time) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	prev := 0
+	if l.seen == nil || !now.Before(l.windowEnd) {
+		prev = l.suppressed
+		l.suppressed = 0
+		l.seen = make(map[string]struct{})
+		l.windowEnd = now.Add(cfHeaderWarnInterval)
+	}
+	if _, dup := l.seen[peer]; dup || len(l.seen) >= cfHeaderWarnMaxPeers {
+		l.suppressed++
+		return false, 0
+	}
+	l.seen[peer] = struct{}{}
+	return true, prev
+}
+
+// loaded reports whether a list is in force. It is nil-safe.
+func (c *CloudflareRanges) loaded() bool { return c != nil && c.snapshot.Load() != nil }
 
 // Counts returns the number of IPv4 and IPv6 ranges currently held.
 func (c *CloudflareRanges) Counts() (v4, v6 int) {
