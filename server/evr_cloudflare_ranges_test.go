@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -347,5 +349,151 @@ func TestCloudflareRanges_StartLoadsStoredListBeforeReturning(t *testing.T) {
 	defer c.Stop()
 	if !containsStr(t, c, "203.0.113.9") {
 		t.Fatal("stored list not in force when Start returned")
+	}
+}
+
+// ---- CF-Connecting-IP mode: log/warn (default) and blocking ----
+
+// Log/warn mode resolves the client address exactly as origin/main does: a
+// non-empty CF-Connecting-IP header replaces the address, from any peer.
+func TestLogOnly_ResolvesExactlyAsOriginMain(t *testing.T) {
+	c, _, _ := refreshedRanges(t)
+	noList := newCFServer(t).ranges(t, zap.NewNop(), &memCFStore{})
+	for _, tc := range []struct {
+		name, peer, peerIP, header, want string
+		ranges                           *CloudflareRanges
+	}{
+		{"cloudflare v4 peer", "203.0.113.9:443", "203.0.113.9", "1.2.3.4", "1.2.3.4", c},
+		{"cloudflare v6 peer", "[2001:db8::9]:443", "2001:db8::9", "2001:4860::1", "2001:4860::1", c},
+		{"non-cloudflare v4 peer", "198.51.100.7:51234", "198.51.100.7", "1.2.3.4", "1.2.3.4", c},
+		{"non-cloudflare v6 peer", "[2001:db9::5]:51234", "2001:db9::5", "1.2.3.4", "1.2.3.4", c},
+		{"malformed header from cloudflare", "203.0.113.9:443", "203.0.113.9", "[^x]*", "[^x]*", c},
+		{"malformed header from other peer", "198.51.100.7:51234", "198.51.100.7", "not-an-ip", "not-an-ip", c},
+		{"no list yet", "203.0.113.9:443", "203.0.113.9", "1.2.3.4", "1.2.3.4", noList},
+		{"no header", "198.51.100.7:51234", "198.51.100.7", "", "198.51.100.7", c},
+		{"header not trimmed", "198.51.100.7:51234", "198.51.100.7", " 1.2.3.4 ", " 1.2.3.4 ", c},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveSessionClientIPLogOnly(zap.NewNop(), cfRequest(tc.peer, tc.header), tc.peerIP, tc.ranges, newCFHeaderWarnLimiter())
+			if got != tc.want {
+				t.Fatalf("client_ip=%q, want %q (origin/main)", got, tc.want)
+			}
+		})
+	}
+}
+
+// Log/warn mode logs one WARN wherever blocking would ignore the header, with the
+// peer, the header value and the reason; and nothing where blocking would trust it.
+func TestLogOnly_WarnsWhereBlockingWouldIgnore(t *testing.T) {
+	c, _, _ := refreshedRanges(t)
+	noList := newCFServer(t).ranges(t, zap.NewNop(), &memCFStore{})
+	for _, tc := range []struct {
+		name, peer, peerIP, header string
+		ranges                     *CloudflareRanges
+		wantReason                 string // "" means no WARN
+	}{
+		{"cloudflare peer, valid header", "203.0.113.9:443", "203.0.113.9", "1.2.3.4", c, ""},
+		{"no header", "198.51.100.7:51234", "198.51.100.7", "", c, ""},
+		{"peer outside the ranges", "198.51.100.7:51234", "198.51.100.7", "1.2.3.4", c, "peer_not_cloudflare"},
+		{"malformed header from cloudflare", "203.0.113.9:443", "203.0.113.9", "[^x]*", c, "malformed_header"},
+		{"blank header", "203.0.113.9:443", "203.0.113.9", "   ", c, "blank_header"},
+		{"no list yet", "203.0.113.9:443", "203.0.113.9", "1.2.3.4", noList, "no_range_list"},
+		{"peer address unparseable", "not-an-address", "not-an-address", "1.2.3.4", c, "peer_unparseable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zap.WarnLevel)
+			resolveSessionClientIPLogOnly(zap.New(core), cfRequest(tc.peer, tc.header), tc.peerIP, tc.ranges, newCFHeaderWarnLimiter())
+			all := logs.All()
+			if tc.wantReason == "" {
+				if len(all) != 0 {
+					t.Fatalf("got %d WARN records, want none: %v", len(all), all)
+				}
+				return
+			}
+			if len(all) != 1 || all[0].Level != zap.WarnLevel {
+				t.Fatalf("got %d records, want exactly one WARN: %v", len(all), all)
+			}
+			f := all[0].ContextMap()
+			if f["reason"] != tc.wantReason {
+				t.Fatalf("reason=%v, want %q", f["reason"], tc.wantReason)
+			}
+			if f["peer"] != tc.peerIP {
+				t.Fatalf("peer=%v, want %q", f["peer"], tc.peerIP)
+			}
+			if f["cf_connecting_ip"] != tc.header {
+				t.Fatalf("cf_connecting_ip=%v, want %q", f["cf_connecting_ip"], tc.header)
+			}
+		})
+	}
+}
+
+// The WARN is bounded: one line per peer per interval, and at most
+// cfHeaderWarnMaxPeers peers per interval. Everything else is counted and
+// reported on the first line of the next interval.
+func TestLogOnly_WarnRateLimitedPerPeerAndBounded(t *testing.T) {
+	c, _, _ := refreshedRanges(t)
+	core, logs := observer.New(zap.WarnLevel)
+	logger := zap.New(core)
+	limit := newCFHeaderWarnLimiter()
+
+	for i := 0; i < 50; i++ {
+		resolveSessionClientIPLogOnly(logger, cfRequest("198.51.100.7:51234", "1.2.3.4"), "198.51.100.7", c, limit)
+	}
+	if n := logs.Len(); n != 1 {
+		t.Fatalf("50 requests from one peer gave %d WARN lines, want 1", n)
+	}
+
+	for i := 0; i < 2000; i++ {
+		peer := fmt.Sprintf("10.%d.%d.%d", (i>>16)&255, (i>>8)&255, i&255)
+		resolveSessionClientIPLogOnly(logger, cfRequest(peer+":1", "1.2.3.4"), peer, c, limit)
+	}
+	if n := logs.Len(); n != cfHeaderWarnMaxPeers {
+		t.Fatalf("2001 peers in one interval gave %d WARN lines, want %d", n, cfHeaderWarnMaxPeers)
+	}
+
+	// 49 repeats of the first peer and 1745 overflow peers were suppressed.
+	wantSuppressed := 49 + (2000 - (cfHeaderWarnMaxPeers - 1))
+	ok, prev := limit.allow("10.9.9.9", time.Now().Add(cfHeaderWarnInterval+time.Second))
+	if !ok || prev != wantSuppressed {
+		t.Fatalf("next interval: logged=%v suppressed_previous=%d, want logged=true suppressed_previous=%d", ok, prev, wantSuppressed)
+	}
+}
+
+// Switching the setting changes the next session's address, with no restart and
+// no rebuild. The default (unset) is log/warn.
+func TestCFConnectingIPBlocking_SwitchTakesEffectWithoutRestart(t *testing.T) {
+	before := ServiceSettings()
+	t.Cleanup(func() { ServiceSettingsUpdate(before) })
+	c, _, _ := refreshedRanges(t)
+	limit := newCFHeaderWarnLimiter()
+	resolve := func() string {
+		return resolveSessionClientIPFromSettings(zap.NewNop(), cfRequest("198.51.100.7:51234", "1.2.3.4"), "198.51.100.7", c, limit)
+	}
+	for _, step := range []struct {
+		blocking bool
+		want     string
+	}{
+		{false, "1.2.3.4"},     // default: log/warn, origin/main's address
+		{true, "198.51.100.7"}, // switched to blocking: the peer's address
+		{false, "1.2.3.4"},     // and back
+	} {
+		ServiceSettingsUpdate(&ServiceSettingsData{CFConnectingIPBlocking: step.blocking})
+		if got := resolve(); got != step.want {
+			t.Fatalf("CFConnectingIPBlocking=%v: client_ip=%q, want %q", step.blocking, got, step.want)
+		}
+	}
+}
+
+// The setting is stored and read under its JSON key, and its zero value is log/warn.
+func TestCFConnectingIPBlocking_SettingsJSON(t *testing.T) {
+	if (ServiceSettingsData{}).CFConnectingIPBlocking {
+		t.Fatal("the zero value must be log/warn, not blocking")
+	}
+	var s ServiceSettingsData
+	if err := json.Unmarshal([]byte(`{"cf_connecting_ip_blocking":true}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	if !s.CFConnectingIPBlocking {
+		t.Fatal("cf_connecting_ip_blocking did not decode")
 	}
 }

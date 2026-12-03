@@ -136,6 +136,11 @@ type ServiceSettingsData struct {
 	EnableVibinatorsGravity   bool          `json:"enable_vibinators_gravity"` // Novelty: redirect social-lobby echo_arena matchmakers toward vibinator's echo_combat
 	UseQuestEncoderFlags      bool          `json:"use_quest_encoder_flags"`   // Send Quest-shifted encoder flag bit layout in LobbySessionSuccessv5 for standalone clients
 	CGNAT                     CGNATSettings `json:"cgnat"`
+	// CFConnectingIPBlocking selects how CF-Connecting-IP is treated. false, the default, is log/warn:
+	// the client address is resolved exactly as before the Cloudflare check, and a WARN is logged
+	// wherever the check would ignore the header. true is blocking: the header is ignored unless the
+	// TCP peer is a published Cloudflare address. Read per session, so a change needs no restart.
+	CFConnectingIPBlocking bool `json:"cf_connecting_ip_blocking"`
 
 	// BlockedQuestVersions refuses the login of a standalone Quest client whose nevr_identity.version (leading
 	// "v" ignored) is listed, unless the account is a Global Operator or Global Developer. Empty changes nothing.

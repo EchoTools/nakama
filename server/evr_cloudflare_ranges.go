@@ -351,6 +351,21 @@ func (c *CloudflareRanges) warnNoList() {
 	}
 }
 
+const (
+	// cfHeaderWarnInterval is the window in which log/warn mode logs one WARN per peer.
+	cfHeaderWarnInterval = time.Hour
+	// cfHeaderWarnMaxPeers caps the distinct peers logged in one window.
+	cfHeaderWarnMaxPeers = 256
+)
+
+// cfHeaderWarnLimiter bounds the log/warn-mode WARN (stub: unbounded).
+type cfHeaderWarnLimiter struct{}
+
+func newCFHeaderWarnLimiter() *cfHeaderWarnLimiter { return &cfHeaderWarnLimiter{} }
+
+// allow reports whether a WARN for peer may be logged at now (stub: always).
+func (l *cfHeaderWarnLimiter) allow(peer string, now time.Time) (bool, int) { return true, 0 }
+
 // Counts returns the number of IPv4 and IPv6 ranges currently held.
 func (c *CloudflareRanges) Counts() (v4, v6 int) {
 	if c == nil {

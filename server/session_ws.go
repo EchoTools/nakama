@@ -153,6 +153,16 @@ func resolveSessionClientIP(logger *zap.Logger, request *http.Request, clientIP 
 	return addr.Unmap().WithZone("").String()
 }
 
+// resolveSessionClientIPFromSettings picks the mode from the service settings (stub: blocking only).
+func resolveSessionClientIPFromSettings(logger *zap.Logger, request *http.Request, clientIP string, ranges *CloudflareRanges, limit *cfHeaderWarnLimiter) string {
+	return resolveSessionClientIP(logger, request, clientIP, ranges)
+}
+
+// resolveSessionClientIPLogOnly is the log/warn mode (stub: blocking, no WARN).
+func resolveSessionClientIPLogOnly(logger *zap.Logger, request *http.Request, clientIP string, ranges *CloudflareRanges, limit *cfHeaderWarnLimiter) string {
+	return resolveSessionClientIP(logger, request, clientIP, ranges)
+}
+
 // peerAddrFromRemoteAddr parses an http.Request.RemoteAddr ("host:port" or a bare host).
 func peerAddrFromRemoteAddr(remoteAddr string) (netip.Addr, error) {
 	remoteAddr = strings.TrimSpace(remoteAddr)
