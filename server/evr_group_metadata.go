@@ -97,6 +97,15 @@ type GroupMetadata struct {
 	LoadoutCommandUsernames  []string `json:"loadout_command_usernames"`            // Discord usernames allowed to use /loadout (legacy, prefer IDs)
 	LoadoutCommandDiscordIDs []string `json:"loadout_command_user_ids"`             // Discord user IDs allowed to use /loadout
 	SuspensionDMFooter       string   `json:"suspension_dm_footer"`                 // Custom footer for suspension DM notifications; empty = default footer
+
+	// ListedOnCommunityPage is the guild admin's wish to appear on the
+	// echovrce.com community page. It is intent only: nothing here lists the
+	// guild, and nothing reads it yet.
+	ListedOnCommunityPage bool `json:"listed_on_community_page"`
+	// DiscordInviteURL is the guild's Discord invite in canonical form,
+	// https://discord.gg/<code>, or empty. guild/settings/apply refuses a value
+	// that is not that form or that its caller did not verify leads to this guild.
+	DiscordInviteURL string `json:"discord_invite_url,omitempty"`
 }
 
 // PublicArenaRoundLength returns the configured public Arena round length,

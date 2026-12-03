@@ -280,6 +280,17 @@ func buildEVRRPCRegistrations(rpcHandler *RPCHandler, sbmm *SkillBasedMatchmaker
 				AllowedGroups: []string{},
 			},
 		},
+		// guild/settings/apply is called server to server (nevr-api), with no
+		// session: its caller proves itself with the service key, which the handler
+		// checks first. RequireAuth false lets the call reach the handler.
+		{
+			ID:      "guild/settings/apply",
+			Handler: GuildSettingsApplyRPC,
+			Permission: &RPCPermission{
+				RequireAuth:   false,
+				AllowedGroups: []string{},
+			},
+		},
 		{
 			ID:      "guild/group/roles/update",
 			Handler: GuildGroupRolesUpdateRPC,
