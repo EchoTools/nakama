@@ -536,6 +536,25 @@ been observed at least once in this repo.
    skip-dir artifact, so **a linted directory buys no protection against this
    class.**
 
+8. **Trusting a per-ticket query to keep guilds apart.** Every EVR ticket carries
+   `+properties.group_id:<guild>` in its query, and that is the only thing that
+   scopes a ticket's search to its own guild. The upstream matchmaker then unions
+   the hits of every ticket and partitions the union by `game_mode` alone
+   (`server/matchmaker_process.go`, `processWithProcessor`), so one processor call
+   can hold several guilds. `EvrMatchmakerFn` used to take `group_id` from
+   `entries[0]` and run the whole batch under it: the isolation held only while one
+   guild queued per cycle, and nothing failed when it stopped holding. This is
+   fail-open on a fail-closed control: a guarantee that "Guild isolation is
+   absolute" rested on the ticket author's query, not on a check at the point of
+   use. Production showed one guild id across 3,647 matches in 7 days, which is why
+   it stayed latent. Fixed by partitioning on `group_id` inside `EvrMatchmakerFn`
+   (`TestIntegrationProcessorCombatCrossGuildIsolation`).
+   **Method:** any code that receives a batch of entries from outside the EVR
+   package and reads `group_id` (or any isolation key) from one element must
+   partition by that key first. A test for isolation must build tickets through
+   `LobbySessionParameters.MatchmakingParameters`, not by hand, and feed two
+   guilds that each can fill a match alone, so a mixed result is visibly wrong.
+
 The dominant related anti-pattern, and the one most often found here, is
 **fail-open on a fail-closed control**: a gate that, when its input is missing
 or its dependency errors, admits instead of refusing.

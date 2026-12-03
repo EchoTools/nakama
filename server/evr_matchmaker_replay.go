@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/heroiclabs/nakama-common/runtime"
@@ -252,9 +253,16 @@ func SaveMatchmakerState(state *MatchmakerState, directory string) (string, erro
 	}
 
 	// Generate filename with timestamp
-	filename := fmt.Sprintf("matchmaker_state_%s_%s.json",
+	// The guild is part of the name: one cycle captures one state per guild.
+	filename := fmt.Sprintf("matchmaker_state_%s_%s_%s.json",
 		state.Timestamp.Format("20060102_150405"),
 		state.Mode,
+		strings.Map(func(r rune) rune {
+			if r == '-' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+				return r
+			}
+			return '_'
+		}, state.GroupID),
 	)
 	filepath := filepath.Join(directory, filename)
 

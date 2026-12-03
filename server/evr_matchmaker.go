@@ -62,6 +62,7 @@ type SkillBasedMatchmaker struct {
 
 type StarvingTicket struct {
 	Ticket         string
+	GroupID        string    // Guild the ticket queued in; scopes pruning to that guild's pass
 	FirstStarvedAt time.Time // When this ticket first became starving
 }
 
@@ -145,6 +146,12 @@ func NewSkillBasedMatchmaker() *SkillBasedMatchmaker {
 }
 
 // Function to be used as a matchmaker processor in Nakama (RegisterMatchmakerProcessor)
+//
+// Guild isolation: the upstream matchmaker partitions the hits of every ticket's
+// query by game_mode only (matchmaker_process.go), so one call can carry the
+// tickets of several guilds. Each ticket's query is scoped to its own guild, but
+// that scoping is not trusted here: the batch is partitioned by group_id and each
+// guild is matched on its own, so no match can span two guilds.
 func (m *SkillBasedMatchmaker) EvrMatchmakerFn(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, entries []runtime.MatchmakerEntry) [][]runtime.MatchmakerEntry {
 	// Mark processing start for backfill coordination
 	m.markProcessStart()
@@ -154,6 +161,33 @@ func (m *SkillBasedMatchmaker) EvrMatchmakerFn(ctx context.Context, logger runti
 		logger.Debug("No candidates found. Matchmaker cannot run.")
 		return nil
 	}
+
+	// Entries with no usable group_id are not dropped here: they land in the
+	// "" partition, where matchGuildEntries logs and refuses them exactly as it
+	// did when such an entry led the batch.
+	var groupOrder []string
+	byGroup := make(map[string][]runtime.MatchmakerEntry)
+	for _, e := range entries {
+		groupID := ""
+		if e != nil && !isNilPresence(e.GetPresence()) && e.GetProperties() != nil {
+			groupID, _ = e.GetProperties()["group_id"].(string)
+		}
+		if _, ok := byGroup[groupID]; !ok {
+			groupOrder = append(groupOrder, groupID)
+		}
+		byGroup[groupID] = append(byGroup[groupID], e)
+	}
+
+	var matches [][]runtime.MatchmakerEntry
+	for _, groupID := range groupOrder {
+		matches = append(matches, m.matchGuildEntries(ctx, logger, db, nk, byGroup[groupID])...)
+	}
+	return matches
+}
+
+// matchGuildEntries runs the matchmaker over entries that all belong to one
+// guild. EvrMatchmakerFn is the only caller and guarantees that.
+func (m *SkillBasedMatchmaker) matchGuildEntries(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, entries []runtime.MatchmakerEntry) [][]runtime.MatchmakerEntry {
 
 	// Filter out malformed entries (nil entry, nil/typed-nil presence, missing
 	// properties). Downstream code in processPotentialMatches, reservations,

@@ -49,19 +49,27 @@ func (m *SkillBasedMatchmaker) buildReservations(logger runtime.Logger, candidat
 		}
 	}
 
-	// Build set of all active tickets in the pool
+	// Build set of all active tickets in the pool, and the guilds this call covers.
+	// EvrMatchmakerFn runs one pass per guild, so a pass sees only its own guild's
+	// tickets and may prune only those.
 	activeTickets := make(map[string]struct{})
+	groupsInPass := make(map[string]struct{})
 	for _, candidate := range candidates {
 		if candidate == nil {
 			continue
 		}
 		for _, entry := range candidate {
 			activeTickets[entry.GetTicket()] = struct{}{}
+			groupID, _ := entry.GetProperties()["group_id"].(string)
+			groupsInPass[groupID] = struct{}{}
 		}
 	}
 
-	// Prune stale starving tickets that are no longer in the pool
-	for ticket := range m.starvingTickets {
+	// Prune stale starving tickets of this pass's guild(s) that are no longer in the pool
+	for ticket, st := range m.starvingTickets {
+		if _, inPass := groupsInPass[st.GroupID]; !inPass {
+			continue
+		}
 		if _, active := activeTickets[ticket]; !active {
 			delete(m.starvingTickets, ticket)
 		}
@@ -82,6 +90,7 @@ func (m *SkillBasedMatchmaker) buildReservations(logger runtime.Logger, candidat
 
 			waitTime := nowUnix - int64(timestamp)
 			ticket := entry.GetTicket()
+			groupID, _ := props["group_id"].(string)
 
 			// Check if already starving
 			if st, exists := m.starvingTickets[ticket]; exists {
@@ -104,6 +113,7 @@ func (m *SkillBasedMatchmaker) buildReservations(logger runtime.Logger, candidat
 				// New starving ticket
 				m.starvingTickets[ticket] = &StarvingTicket{
 					Ticket:         ticket,
+					GroupID:        groupID,
 					FirstStarvedAt: now,
 				}
 				starvingSessionIDs[entry.GetPresence().GetSessionId()] = struct{}{}

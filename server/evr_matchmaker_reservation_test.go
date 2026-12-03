@@ -469,3 +469,42 @@ func TestHelperFunctions(t *testing.T) {
 		}
 	})
 }
+
+// One matchmaker cycle runs buildReservations once per guild (EvrMatchmakerFn
+// partitions by group_id). Guild B's pass must not prune guild A's starving
+// state, or A's FirstStarvedAt resets every cycle and its safety valve never
+// fires.
+func TestBuildReservations_PruneIsScopedToTheGuildBeingProcessed(t *testing.T) {
+	m := NewSkillBasedMatchmaker()
+	old := float64(time.Now().UTC().Unix() - 120)
+	entry := func(ticket, session, group string) runtime.MatchmakerEntry {
+		return &MatchmakerEntry{
+			Ticket:     ticket,
+			Presence:   &MatchmakerPresence{UserId: session, SessionId: session, Username: session, Node: "n"},
+			Properties: map[string]any{"timestamp": old, "group_id": group},
+		}
+	}
+	settings := &GlobalMatchmakingSettings{ReservationThresholdSecs: 90, MaxReservationRatio: 0.4, ReservationSafetyValveSecs: 300}
+	logger := NewRuntimeGoLogger(zap.NewNop())
+
+	m.buildReservations(logger, [][]runtime.MatchmakerEntry{{entry("ticketA", "sA", "guild-a")}}, nil, settings)
+	started := m.starvingTickets["ticketA"]
+	if started == nil {
+		t.Fatalf("guild A's ticket should be starving after its own pass")
+	}
+
+	m.buildReservations(logger, [][]runtime.MatchmakerEntry{{entry("ticketB", "sB", "guild-b")}}, nil, settings)
+
+	if m.starvingTickets["ticketA"] != started {
+		t.Errorf("guild B's pass pruned or replaced guild A's starving ticket")
+	}
+	if m.starvingTickets["ticketB"] == nil {
+		t.Errorf("guild B's own ticket should be starving")
+	}
+
+	// A guild's own pass still prunes its tickets that left the pool.
+	m.buildReservations(logger, [][]runtime.MatchmakerEntry{{entry("ticketA2", "sA2", "guild-a")}}, nil, settings)
+	if m.starvingTickets["ticketA"] != nil {
+		t.Errorf("guild A's pass should prune its own departed ticket")
+	}
+}
