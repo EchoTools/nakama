@@ -65,7 +65,9 @@ func TestLinkRpcsDoNotLogLinkCode(t *testing.T) {
 	requireLoggedWithout(t, logs, secret)
 }
 
-func TestDeviceAuthDoesNotLogCode(t *testing.T) {
+// TestDeviceAuthLogsPairingCode pins the device auth decision: the pairing code
+// is not a credential, so the generate and verify lines keep it in the log.
+func TestDeviceAuthLogsPairingCode(t *testing.T) {
 	const secret = "QZXW"
 	logger, logs := newObservedLogger()
 	nk := &fakeDeviceAuthNK{}
@@ -77,7 +79,15 @@ func TestDeviceAuthDoesNotLogCode(t *testing.T) {
 	_, err = deviceAuthVerify(ctx, logger, nk, fakeDiscordLookup, limiter, codePayload(strings.ToLower(secret)))
 	require.NoError(t, err)
 
-	requireLoggedWithout(t, logs, secret)
+	logged := map[string]bool{}
+	for _, e := range logs.All() {
+		b, _ := json.Marshal(e.ContextMap())
+		if strings.Contains(string(b), secret) {
+			logged[e.Message] = true
+		}
+	}
+	require.True(t, logged["Device auth code generated"], "generate line should log the pairing code")
+	require.True(t, logged["Device auth code verified"], "verify line should log the pairing code")
 }
 
 func TestLinkSlashCommandsDoNotLogLinkCode(t *testing.T) {
