@@ -993,8 +993,6 @@ func (d *DiscordIntegrator) guildSync(ctx context.Context, logger *zap.Logger, g
 		return fmt.Errorf("error storing guild group: %w", err)
 	}
 
-	d.guildGroupRegistry.Add(gg)
-
 	return nil
 }
 

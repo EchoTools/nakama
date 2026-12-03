@@ -226,6 +226,73 @@ func TestGuildGroupStore_RoleCacheStoreLeavesSettingsAlone(t *testing.T) {
 	}
 }
 
+// The registry serves enforcement and permission code, so a role-cache store must
+// not put its old copy of the metadata back there either. The registry entry a
+// settings save published carries the new value; a store of the stale group
+// keeps it and takes only the state.
+func TestGuildGroupStore_RoleCacheStoreKeepsRegistryMetadata(t *testing.T) {
+	nk, gid, _ := newGroupWriteFixture(t, `{"guild_id":"222","owner_id":"owner-uid"}`)
+	ctx := context.Background()
+
+	stale, err := GuildGroupLoad(ctx, nk, gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups := map[string]*GuildGroup{gid: stale}
+	registry := &GuildGroupRegistry{guildGroups: atomic.NewPointer(&groups)}
+	prev := guildMetadataRegistry
+	t.Cleanup(func() { guildMetadataRegistry = prev })
+	guildMetadataRegistry = func() *GuildGroupRegistry { return registry }
+
+	if _, err := guildMetadataUpdate(ctx, nk, gid, func(md *GroupMetadata) error {
+		md.BlockVPNUsers = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !registry.Get(gid).BlockVPNUsers {
+		t.Fatalf("the save did not reach the registry")
+	}
+
+	// stale is the copy the role-cache path holds; it still says false.
+	if err := GuildGroupStore(ctx, nk, registry, stale); err != nil {
+		t.Fatalf("GuildGroupStore: %v", err)
+	}
+	if !registry.Get(gid).BlockVPNUsers {
+		t.Fatalf("the role-cache store put stale metadata back in the registry")
+	}
+	if registry.Get(gid).State != stale.State {
+		t.Fatalf("the registry entry does not carry the stored state")
+	}
+}
+
+// guild/group/update with metadata and rules text in one request: the registry
+// ends with the new metadata, not the group read before the write.
+func TestGuildGroupUpdateRPC_MetadataAndRulesTogetherReachRegistry(t *testing.T) {
+	nk, gid, _ := newGroupWriteFixture(t, `{"guild_id":"222","owner_id":"owner-uid"}`)
+	stale, err := GuildGroupLoad(context.Background(), nk, gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups := map[string]*GuildGroup{gid: stale}
+	registry := &GuildGroupRegistry{guildGroups: atomic.NewPointer(&groups)}
+	prev := guildMetadataRegistry
+	t.Cleanup(func() { guildMetadataRegistry = prev })
+	guildMetadataRegistry = func() *GuildGroupRegistry { return registry }
+
+	payload := `{"group_id":"` + gid + `","rules_text":"new rules","metadata":{"block_vpn_users":true}}`
+	if _, err := GuildGroupUpdateRPC(inhOwnerCtx, newCaptureLogger(), nil, nk, payload); err != nil {
+		t.Fatal(err)
+	}
+	got := registry.Get(gid)
+	if !got.BlockVPNUsers {
+		t.Fatalf("the rules-text registry add put the metadata read before the write back")
+	}
+	if got.State.RulesText != "new rules" {
+		t.Fatalf("registry rules = %q", got.State.RulesText)
+	}
+}
+
 // NK-T7. GroupMetadataSave overwrites a guild's metadata row whole, and
 // GroupUpdate with a metadata map does the same. Both are only safe under the
 // per-guild lock, so outside the saveGroupMetadata default no server code may
@@ -254,6 +321,22 @@ func TestMetadataWritersAreRoutedThroughTheSeam(t *testing.T) {
 			}
 			return true
 		})
+		// Raw SQL that writes the metadata column is a writer too. Upstream Nakama's
+		// own group code is not ours; only evr_*.go is scanned for it.
+		if strings.HasPrefix(name, "evr_") {
+			for _, decl := range f.Decls {
+				if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == "GroupMetadataSave" {
+					continue
+				}
+				ast.Inspect(decl, func(n ast.Node) bool {
+					if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING &&
+						strings.Contains(lit.Value, "UPDATE groups") && strings.Contains(lit.Value, "metadata") {
+						offenders = append(offenders, fset.Position(lit.Pos()).String()+": raw SQL writes groups.metadata")
+					}
+					return true
+				})
+			}
+		}
 		ast.Inspect(f, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {

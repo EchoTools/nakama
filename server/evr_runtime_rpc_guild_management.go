@@ -154,12 +154,9 @@ func GuildGroupUpdateRPC(ctx context.Context, logger runtime.Logger, db *sql.DB,
 		return "", runtime.NewError(err.Error(), 3)
 	}
 
-	if update := buildGroupUpdateInput(gg, &req); update != nil {
-		if err := nk.GroupUpdate(ctx, req.GroupID, SystemUserID, update.Name, "", update.LangTag, update.Description, update.AvatarURL, update.Open, nil, int(gg.Group.MaxCount)); err != nil {
-			return "", runtime.NewError("failed to update group", 13)
-		}
-	}
-
+	// The metadata is written first: it is the one write that can still be
+	// refused after the checks above, because it is validated again against the
+	// value stored now, under the guild's lock. A refusal then changes nothing.
 	if req.Metadata != nil {
 		// The request replaces the stored metadata whole, as it always has, but
 		// under the guild's lock and against the value stored now: the server-owned
@@ -188,13 +185,20 @@ func GuildGroupUpdateRPC(ctx context.Context, logger runtime.Logger, db *sql.DB,
 		}
 	}
 
+	if update := buildGroupUpdateInput(gg, &req); update != nil {
+		if err := nk.GroupUpdate(ctx, req.GroupID, SystemUserID, update.Name, "", update.LangTag, update.Description, update.AvatarURL, update.Open, nil, int(gg.Group.MaxCount)); err != nil {
+			return "", runtime.NewError("failed to update group", 13)
+		}
+	}
+
 	if changed {
 		if err := StorableWrite(ctx, nk, ServiceSettings().DiscordBotUserID, gg.State); err != nil {
 			logger.WithField("error", err).Error("Failed to save guild rules text")
 			return "", runtime.NewError("failed to save rules", 13)
 		}
-		if appBot := globalAppBot.Load(); appBot != nil && appBot.guildGroupRegistry != nil {
-			appBot.guildGroupRegistry.Add(gg)
+		// gg's metadata was read before the write above; keep the registry's.
+		if registry := guildMetadataRegistry(); registry != nil {
+			registry.AddKeepingMetadata(gg)
 		}
 		logger.WithFields(map[string]interface{}{
 			"op":         "guild/group/update",

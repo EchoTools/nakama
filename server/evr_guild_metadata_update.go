@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"maps"
 	"net/textproto"
 	"sync"
 
@@ -87,6 +88,12 @@ func publishGuildMetadata(groupID string, md *GroupMetadata) {
 	}
 	next := *current
 	next.GroupMetadata = *md
+	// The entry gets its own copy of the one map callers index into, and never a
+	// nil one (NewGuildGroup guarantees the same), so it shares nothing with md.
+	next.MatchmakingChannelIDs = maps.Clone(md.MatchmakingChannelIDs)
+	if next.MatchmakingChannelIDs == nil {
+		next.MatchmakingChannelIDs = make(map[string]string)
+	}
 	registry.Add(&next)
 }
 

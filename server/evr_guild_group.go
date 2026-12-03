@@ -297,7 +297,7 @@ func GuildGroupLoad(ctx context.Context, nk runtime.NakamaModule, groupID string
 }
 
 // GuildGroupStore stores the guild group's state, and only its state, and puts the
-// group in the registry.
+// group in the registry with the metadata the registry already holds.
 //
 // It does not write metadata. The group it is handed is usually a registry copy,
 // which can be a minute old, and writing its metadata back would revert any
@@ -309,7 +309,7 @@ func GuildGroupStore(ctx context.Context, nk runtime.NakamaModule, guildGroupReg
 		return fmt.Errorf("failed to write guild group state: %w", err)
 	}
 	if guildGroupRegistry != nil {
-		guildGroupRegistry.Add(group)
+		guildGroupRegistry.AddKeepingMetadata(group)
 	}
 	return nil
 }

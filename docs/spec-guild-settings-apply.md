@@ -19,6 +19,11 @@ takes a mutex for that guild and then:
 3. saves it (`saveGroupMetadata`);
 4. replaces the guild's registry entry with a copy that carries the new metadata.
 
+The registry serves enforcement and permission code, so it must not go back to
+older metadata either. `GuildGroupRegistry.AddKeepingMetadata` is how a caller
+that changed only state or the group (the role cache, the rules text, guild sync)
+adds its group: it keeps the metadata the registry already holds.
+
 `apply` sees the value stored now, so a change is re-applied on top of fresh data
 instead of overwriting it. It must have no side effects outside the metadata it is
 given. The lock makes a conflict impossible in one process, which is the
@@ -49,6 +54,9 @@ package and fails if `GroupMetadataSave` is called anywhere but the
 
 The Nakama `http_key` is not a secret: the web app ships it in its public
 `config.json`, and any RPC gated only by it is a public RPC.
+
+`serviceKeyOK` has no caller until the RPC that needs it is added (`guild/settings/apply`,
+the next piece); it is here first so its table test and the lock land together.
 
 A server-to-server RPC registers with `RequireAuth: false` and its handler starts
 with `serviceKeyOK(ctx)`. The caller sends `X-Nevr-Service-Key`; nakama compares it
