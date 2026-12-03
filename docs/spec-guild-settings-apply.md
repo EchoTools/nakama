@@ -126,8 +126,8 @@ Settable keys, with their bounds:
 
 Not settable, and refused by name: `guild_id`, `owner_id`, `roles`,
 `matchmaking_channel_ids`, `sessions_channel_id`, `active_features`,
-`alt_notification_threshold`, the legacy `minimum_account_age_days` (the form sends
-`minimum_discord_account_age_days`), `community_invite_status` (reserved: the daily
+`alt_notification_threshold`, the legacy `minimum_account_age_days`,
+`community_invite_status` (reserved: the daily
 invite check will own it), and every key not in the table.
 
 The bounds were checked against the code that reads each value. `fraud_score_threshold`
@@ -139,6 +139,18 @@ vanishingly small rate would overflow the conversion; hence the 0.01 floor. The 
 goes into a Discord embed footer, which allows 2048 characters. Dropping an
 inheritance link without sending its filter drops the filter too, as
 `guild/group/update` does; a filter sent for a link that is not there is refused.
+
+The legacy age key is not settable, but it is retired: the gate a guild enforces is
+`minimum_discord_account_age_days` when that is above zero and the legacy key
+otherwise (`MinimumDiscordAccountAge`), so sending the new key, zero included,
+clears the legacy one. Without that a guild that still carries the legacy key could
+not turn its gate down. This is the one key that changes beside the one sent.
+
+Text is refused if it holds a control character: NUL, which the database refuses and
+which would fail a write after others had landed, and any other control character
+except tab and line feed in the free-text fields (footer, rules, description).
+Inheritance links and filters are validated only when the patch sends one of them: a
+stored filter that predates a rule does not block an unrelated save.
 
 `rules_text` goes through `applyRulesTextUpdate` (4096 bytes). `open`, `name`,
 `description` and `avatar_url` go through `buildGroupUpdateInput`, so an empty name,
@@ -152,11 +164,15 @@ set to a non-empty value, `invite_check` is required, and nakama refuses (`3`) u
 `invite_check.code` is the code in the URL and `invite_check.discord_guild_id` is
 this guild's own Discord id. The id nakama holds is the authoritative one. Clearing
 the invite needs no check, and a check without an invite is refused. Nakama does not
-store the check: the daily re-check and the invite status are a later piece.
+store the check: the daily re-check and the invite status are a later piece. The
+check is as trustworthy as the service key: nakama does not look at `expires_at` or
+`checked_at`, and compares the code exactly (Discord codes are not case-sensitive,
+so a differently cased URL is refused, which is the safe side).
 
 ### Order and logging
 
-The actor is checked first (`canManageGuild`, as defence in depth: it catches a
+A call without a valid service key is refused with `16`, logged at Warn with no key
+material, and reads and writes nothing. The actor is checked first (`canManageGuild`, as defence in depth: it catches a
 caller that checked one guild and applied to another, and does not stop a leaked
 service key, which can name any actor). Then everything is validated. Only then does
 anything write: the metadata first, under the guild's lock and against the value

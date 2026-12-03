@@ -92,6 +92,22 @@ var guildSettingKeys = map[string]func(json.RawMessage) error{
 	"suspension_inheritance_filters":           settingInheritanceFilters,
 }
 
+// hasControlChars reports whether v holds a control character: NUL, which the
+// database refuses in jsonb and text and so would fail a write after others
+// had landed, or any other control character that is not meant to be there.
+// allowLayout permits tab, line feed and carriage return, for free text.
+func hasControlChars(v string, allowLayout bool) bool {
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			if allowLayout && (r == '\t' || r == '\n' || r == '\r') {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func isJSONNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
@@ -128,6 +144,10 @@ func settingSnowflake(raw json.RawMessage) error {
 func settingInt(lo, hi int64) func(json.RawMessage) error {
 	return func(raw json.RawMessage) error {
 		var n json.Number
+		// json.Number would accept the string "30"; a number must be a number.
+		if bytes.HasPrefix(bytes.TrimSpace(raw), []byte(`"`)) {
+			return fmt.Errorf("must be a whole number from %d to %d", lo, hi)
+		}
 		if err := decodeSetting(raw, &n); err != nil {
 			return fmt.Errorf("must be a whole number from %d to %d", lo, hi)
 		}
@@ -159,8 +179,8 @@ func settingStringList(raw json.RawMessage) error {
 		return fmt.Errorf("must have at most %d entries", maxSettingStringEntries)
 	}
 	for _, e := range v {
-		if e == "" || len(e) > maxSettingStringEntryBytes {
-			return fmt.Errorf("entries must be 1 to %d bytes", maxSettingStringEntryBytes)
+		if e == "" || len(e) > maxSettingStringEntryBytes || hasControlChars(e, false) {
+			return fmt.Errorf("entries must be 1 to %d bytes, with no control characters", maxSettingStringEntryBytes)
 		}
 	}
 	return nil
@@ -173,6 +193,9 @@ func settingFooter(raw json.RawMessage) error {
 	}
 	if len(v) > maxSuspensionDMFooterBytes {
 		return fmt.Errorf("must be at most %d bytes", maxSuspensionDMFooterBytes)
+	}
+	if hasControlChars(v, true) {
+		return errors.New("must not contain control characters")
 	}
 	return nil
 }
@@ -244,13 +267,24 @@ func applyGuildSettingsPatch(md *GroupMetadata, patch map[string]json.RawMessage
 	// A guild that drops an inheritance link and does not say what happens to that
 	// link's filter drops the filter with it, as guild/group/update has always
 	// done. A filter the patch sets for a link that is not there is still refused.
-	if _, linksSent := patch["suspension_inheritence_group_ids"]; linksSent {
-		if _, filtersSent := patch["suspension_inheritance_filters"]; !filtersSent {
-			next.SuspensionInheritanceFilters = retainedInheritanceFilters(md.SuspensionInheritanceFilters, next.SuspensionInheritanceGroupIDs)
+	_, linksSent := patch["suspension_inheritence_group_ids"]
+	_, filtersSent := patch["suspension_inheritance_filters"]
+	if linksSent && !filtersSent {
+		next.SuspensionInheritanceFilters = retainedInheritanceFilters(md.SuspensionInheritanceFilters, next.SuspensionInheritanceGroupIDs)
+	}
+	// Only when the patch touches them: a stored filter that predates a rule is not
+	// the business of a save that sets something else.
+	if linksSent || filtersSent {
+		if err := next.ValidateSuspensionInheritanceFilters(); err != nil {
+			return err
 		}
 	}
-	if err := next.ValidateSuspensionInheritanceFilters(); err != nil {
-		return err
+	// The age gate the guild enforces is the new key when it is above zero and the
+	// legacy key otherwise (MinimumDiscordAccountAge). Setting the new key, to zero
+	// included, retires the legacy one, or a guild that still carries it could not
+	// turn the gate down.
+	if _, ageSent := patch["minimum_discord_account_age_days"]; ageSent {
+		next.LegacyMinimumAccountAgeDays = 0
 	}
 	*md = next
 	return nil
@@ -317,6 +351,9 @@ func GuildSettingsApplyRPC(ctx context.Context, logger runtime.Logger, db *sql.D
 	// Before anything is read or written. The http_key that reaches this RPC is
 	// public, so this is the only thing that authenticates the caller.
 	if !serviceKeyOK(ctx) {
+		// No key material, and no request detail: this is reachable by anyone who
+		// knows the public http_key, so a probe should be visible and nothing more.
+		logger.WithField("rpc_id", "guild/settings/apply").Warn("guild/settings/apply refused: missing or wrong service key")
 		return "", runtime.NewError("unauthenticated", 16)
 	}
 
@@ -365,6 +402,9 @@ func GuildSettingsApplyRPC(ctx context.Context, logger runtime.Logger, db *sql.D
 		if utf8.RuneCountInString(*req.Name) > maxGroupTextLength {
 			return "", invalidArg("name must be at most %d characters", maxGroupTextLength)
 		}
+		if hasControlChars(*req.Name, false) {
+			return "", invalidArg("name must not contain control characters")
+		}
 		top.Name = *req.Name
 		if top.Name != "" {
 			keys = append(keys, "name")
@@ -373,6 +413,9 @@ func GuildSettingsApplyRPC(ctx context.Context, logger runtime.Logger, db *sql.D
 	if req.Description != nil {
 		if utf8.RuneCountInString(*req.Description) > maxGroupTextLength {
 			return "", invalidArg("description must be at most %d characters", maxGroupTextLength)
+		}
+		if hasControlChars(*req.Description, true) {
+			return "", invalidArg("description must not contain control characters")
 		}
 		top.Description = *req.Description
 		if top.Description != "" {
@@ -383,6 +426,9 @@ func GuildSettingsApplyRPC(ctx context.Context, logger runtime.Logger, db *sql.D
 		if len(*req.AvatarURL) > maxAvatarURLBytes {
 			return "", invalidArg("avatar_url must be at most %d bytes", maxAvatarURLBytes)
 		}
+		if hasControlChars(*req.AvatarURL, false) {
+			return "", invalidArg("avatar_url must not contain control characters")
+		}
 		top.AvatarURL = *req.AvatarURL
 		if top.AvatarURL != "" {
 			keys = append(keys, "avatar_url")
@@ -390,6 +436,9 @@ func GuildSettingsApplyRPC(ctx context.Context, logger runtime.Logger, db *sql.D
 	}
 	if req.Open != nil {
 		keys = append(keys, "open")
+	}
+	if req.RulesText != nil && hasControlChars(*req.RulesText, true) {
+		return "", invalidArg("rules_text must not contain control characters")
 	}
 	rulesChanged, err := applyRulesTextUpdate(gg, top)
 	if err != nil {

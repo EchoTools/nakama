@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/heroiclabs/nakama-common/api"
 	"github.com/heroiclabs/nakama-common/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -105,6 +106,32 @@ func storedMetadata(t *testing.T, stored string) *GroupMetadata {
 	return md
 }
 
+// jsonSubset reports whether every value in want is in got: objects may gain keys
+// (the struct materializes empty defaults the stored bytes never had), and
+// everything else must be equal.
+func jsonSubset(want, got json.RawMessage) bool {
+	var w, g any
+	if json.Unmarshal(want, &w) != nil || json.Unmarshal(got, &g) != nil {
+		return false
+	}
+	var sub func(w, g any) bool
+	sub = func(w, g any) bool {
+		wm, wok := w.(map[string]any)
+		gm, gok := g.(map[string]any)
+		if wok && gok {
+			for k, wv := range wm {
+				gv, ok := gm[k]
+				if !ok || !sub(wv, gv) {
+					return false
+				}
+			}
+			return true
+		}
+		return fmt.Sprint(w) == fmt.Sprint(g) && wok == gok
+	}
+	return sub(w, g)
+}
+
 // NK-T3. Every settable key, sent alone, changes that key and no other: the keys
 // that were not sent keep what was stored, including the omitempty ones, and a
 // false sent explicitly overwrites a stored true.
@@ -118,19 +145,39 @@ func TestApplyGuildSettingsPatch_EachKeyChangesOnlyItself(t *testing.T) {
 		t.Run(k, func(t *testing.T) {
 			md := storedMetadata(t, richStored)
 			before := asMap(t, md)
+			// The bytes as stored, not as this process would marshal them: a field
+			// that round-trips differently (time, nil versus empty, a float) would
+			// change on both sides of a before/after comparison and be missed.
+			orig := map[string]json.RawMessage{}
+			require.NoError(t, json.Unmarshal([]byte(richStored), &orig))
+			require.NotEqual(t, strings.Join(strings.Fields(sample), ""), strings.Join(strings.Fields(string(orig[k])), ""), "the sample for %s equals the stored value, so it proves nothing", k)
 
 			err := applyGuildSettingsPatch(md, map[string]json.RawMessage{k: json.RawMessage(sample)})
 			require.NoError(t, err)
 
 			after := asMap(t, md)
 			assert.JSONEq(t, sample, string(after[k]), "%s was not applied", k)
+			// The one key that follows another: the age gate's legacy twin is
+			// cleared when the new key is sent (see AgeGateAndItsLegacyKey).
+			derived := map[string]bool{}
+			if k == "minimum_discord_account_age_days" {
+				derived["minimum_account_age_days"] = true
+			}
+			for other, was := range orig {
+				if other == k || derived[other] {
+					continue
+				}
+				assert.True(t, jsonSubset(was, after[other]), "%s changed while only %s was sent: stored %s, now %s", other, k, was, after[other])
+			}
 			for other, was := range before {
-				if other == k {
+				if other == k || derived[other] {
 					continue
 				}
 				assert.JSONEq(t, string(was), string(after[other]), "%s changed while only %s was sent", other, k)
 			}
-			assert.Len(t, after, len(before), "a key appeared or vanished")
+			if !derived["minimum_account_age_days"] {
+				assert.Len(t, after, len(before), "a key appeared or vanished")
+			}
 		})
 	}
 	for k := range settingSamples {
@@ -140,14 +187,50 @@ func TestApplyGuildSettingsPatch_EachKeyChangesOnlyItself(t *testing.T) {
 	}
 }
 
-// The age gate is the field with a legacy twin: sending the new key leaves the
-// old one as it was, and the old key is not settable at all.
-func TestApplyGuildSettingsPatch_LegacyAgeKeyIsNotSettable(t *testing.T) {
-	md := storedMetadata(t, richStored)
-	err := applyGuildSettingsPatch(md, map[string]json.RawMessage{"minimum_account_age_days": json.RawMessage(`1`)})
+// The age gate is the field with a legacy twin, and the effective gate is the new
+// key when it is above zero and the old one otherwise. A guild that still has the
+// old key and sets the new one to 0 must end with the gate off, not stuck on the
+// old value, so sending the new key clears the old one. The old key itself is not
+// settable.
+func TestApplyGuildSettingsPatch_AgeGateAndItsLegacyKey(t *testing.T) {
+	t.Run("the legacy key is not settable", func(t *testing.T) {
+		md := storedMetadata(t, richStored)
+		err := applyGuildSettingsPatch(md, map[string]json.RawMessage{"minimum_account_age_days": json.RawMessage(`1`)})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "minimum_account_age_days")
+		assert.Equal(t, 5, md.LegacyMinimumAccountAgeDays)
+	})
+	for _, tc := range []struct {
+		sent string
+		want int
+	}{{"0", 0}, {"3", 3}, {"30", 30}} {
+		t.Run("sending "+tc.sent+" over a stored legacy 5", func(t *testing.T) {
+			md := storedMetadata(t, `{"guild_id":"222","minimum_account_age_days":5}`)
+			require.NoError(t, applyGuildSettingsPatch(md, map[string]json.RawMessage{"minimum_discord_account_age_days": json.RawMessage(tc.sent)}))
+			assert.Equal(t, tc.want, md.MinimumDiscordAccountAge(), "the gate the guild now enforces")
+			assert.Zero(t, md.LegacyMinimumAccountAgeDays)
+		})
+	}
+	t.Run("other keys leave the legacy key alone", func(t *testing.T) {
+		md := storedMetadata(t, `{"guild_id":"222","minimum_account_age_days":5}`)
+		require.NoError(t, applyGuildSettingsPatch(md, map[string]json.RawMessage{"block_vpn_users": json.RawMessage(`true`)}))
+		assert.Equal(t, 5, md.MinimumDiscordAccountAge())
+	})
+}
+
+// A stored value that predates a bound is not the caller's to fix: a stored
+// inheritance filter for a link that is gone does not stop an unrelated save.
+func TestApplyGuildSettingsPatch_StoredInheritanceProblemDoesNotBlockOtherKeys(t *testing.T) {
+	md := storedMetadata(t, `{"guild_id":"222","suspension_inheritence_group_ids":[],"suspension_inheritance_filters":{"gone":{"scope":"all"}}}`)
+	require.NoError(t, applyGuildSettingsPatch(md, map[string]json.RawMessage{"block_vpn_users": json.RawMessage(`true`)}))
+	assert.True(t, md.BlockVPNUsers)
+	// But sending a filter for a link that is not there is refused.
+	err := applyGuildSettingsPatch(md, map[string]json.RawMessage{"suspension_inheritance_filters": json.RawMessage(`{"gone":{"scope":"all"}}`)})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "minimum_account_age_days")
-	assert.Equal(t, 5, md.LegacyMinimumAccountAgeDays)
+	// And touching the links without sending filters drops the orphan, as a link
+	// being removed does.
+	require.NoError(t, applyGuildSettingsPatch(md, map[string]json.RawMessage{"suspension_inheritence_group_ids": json.RawMessage(`[]`)}))
+	assert.Empty(t, md.SuspensionInheritanceFilters)
 }
 
 // Dropping an inheritance link without saying what becomes of its filter drops the
@@ -201,6 +284,22 @@ func TestApplyGuildSettingsPatch_Refusals(t *testing.T) {
 		{"invite elsewhere", `{"discord_invite_url":"https://evil.example/discord.gg/abc"}`, "discord_invite_url"},
 		{"filter for an unlinked source", `{"suspension_inheritance_filters":{"nope":{"scope":"all"}}}`, "nope"},
 		{"filter with a bad scope", `{"suspension_inheritance_filters":{"src-1":{"scope":"weird"}}}`, "scope"},
+		{"key in another case", `{"Block_VPN_Users":true}`, "Block_VPN_Users"},
+		{"server-owned key in another case", `{"GUILD_ID":"999"}`, "GUILD_ID"},
+		{"int as a quoted string", `{"fraud_score_threshold":"30"}`, "fraud_score_threshold"},
+		{"int as an exponent", `{"fraud_score_threshold":1e2}`, "fraud_score_threshold"},
+		{"int beyond 64 bits", `{"fraud_score_threshold":9999999999999999999}`, "fraud_score_threshold"},
+		{"int as null", `{"fraud_score_threshold":null}`, "fraud_score_threshold"},
+		{"float as null", `{"create_command_rate_limit_per_minute":null}`, "create_command_rate_limit_per_minute"},
+		{"float as a string", `{"create_command_rate_limit_per_minute":"1"}`, "create_command_rate_limit_per_minute"},
+		{"list as null", `{"allowed_features":null}`, "allowed_features"},
+		{"filters as null", `{"suspension_inheritance_filters":null}`, "suspension_inheritance_filters"},
+		{"string as null", `{"suspension_dm_footer":null}`, "suspension_dm_footer"},
+		{"invite as null", `{"discord_invite_url":null}`, "discord_invite_url"},
+		{"channel as null", `{"audit_channel_id":null}`, "audit_channel_id"},
+		{"NUL in the footer", `{"suspension_dm_footer":"a\u0000b"}`, "suspension_dm_footer"},
+		{"control character in the footer", `{"suspension_dm_footer":"a\u0007b"}`, "suspension_dm_footer"},
+		{"NUL in a list entry", `{"allowed_features":["a\u0000"]}`, "allowed_features"},
 		{"links dropped but a filter for one sent", `{"suspension_inheritence_group_ids":[],"suspension_inheritance_filters":{"src-1":{"scope":"all"}}}`, "src-1"},
 	}
 	for _, tc := range tests {
@@ -248,7 +347,8 @@ func TestGuildSettingsApply_ReachableWithoutSessionThenRefusedWithoutKey(t *test
 	if reg.Permission != nil {
 		perm = *reg.Permission
 	}
-	nk, gid, table := applyFixture(t, richStored)
+	base, gid, table := applyFixture(t, richStored)
+	nk := &readCountingNakama{groupWriteNakama: base}
 	wrapped := WithRPCAuthorization(reg.ID, perm, reg.Handler)
 	payload := applyPayload(gid, "owner-uid", `"metadata":{"block_vpn_users":false}`)
 
@@ -258,16 +358,35 @@ func TestGuildSettingsApply_ReachableWithoutSessionThenRefusedWithoutKey(t *test
 		"key env unset":                         context.WithValue(context.Background(), runtime.RUNTIME_CTX_HEADERS, map[string][]string{"X-Nevr-Service-Key": {applyTestKey}}), //nolint:staticcheck // SA1029: key type is dictated by the runtime API
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := wrapped(ctx, NewRuntimeGoLogger(zap.NewNop()), nil, nk, payload)
+			logger := newCaptureLogger()
+			_, err := wrapped(ctx, logger, nil, nk, payload)
 			require.Error(t, err)
 			assert.Equal(t, 16, runtimeErrCode(t, err), "want Unauthenticated from the handler, not the middleware's refusal or another code")
 			assert.Equal(t, 0, table.updates, "a refused call wrote")
+			assert.Equal(t, 0, nk.reads, "a refused call read the guild")
+			var warned bool
+			for _, e := range *logger.events {
+				warned = warned || (e.level == "warn" && strings.Contains(e.msg, "service key"))
+			}
+			assert.True(t, warned, "a refused service key is not logged: a probe of the public endpoint would be invisible")
 		})
 	}
 
 	// And the right key gets through the same wrapper.
 	_, err := wrapped(applyCtx(applyTestKey), NewRuntimeGoLogger(zap.NewNop()), nil, nk, payload)
 	require.NoError(t, err)
+}
+
+// readCountingNakama counts how many times the guild was read, which a call that
+// failed authentication must never do.
+type readCountingNakama struct {
+	*groupWriteNakama
+	reads int
+}
+
+func (n *readCountingNakama) GroupsGetId(ctx context.Context, ids []string) ([]*api.Group, error) {
+	n.reads++
+	return n.groupWriteNakama.GroupsGetId(ctx, ids)
 }
 
 // NK-T8. Even with a valid service key, an actor who cannot manage the guild is
@@ -298,6 +417,12 @@ func TestGuildSettingsApply_RefusalWritesNothing(t *testing.T) {
 		"name too long":             `"name":"` + strings.Repeat("n", maxGroupTextLength+1) + `"`,
 		"metadata not an object":    `"metadata":[1]`,
 		"unknown member":            `"metadatum":{"block_vpn_users":false}`,
+		"NUL in rules":              `"rules_text":"a\u0000b"`,
+		"NUL in name":               `"name":"a\u0000b"`,
+		"NUL in description":        `"description":"a\u0000b"`,
+		"NUL in avatar":             `"avatar_url":"http://x/\u0000"`,
+		"control char in name":      `"name":"a\nb"`,
+		"NUL in the footer":         `"metadata":{"suspension_dm_footer":"a\u0000b"},"name":"renamed"`,
 		"invite_check without url":  `"metadata":{"block_vpn_users":false},"invite_check":{"code":"abc","discord_guild_id":"222"}`,
 	}
 	for name, rest := range requests {
@@ -398,6 +523,8 @@ func TestGuildSettingsApply_InviteCheck(t *testing.T) {
 			require.Error(t, err)
 			assert.Equal(t, 3, runtimeErrCode(t, err))
 			assert.Equal(t, 0, table.updates)
+			assert.Equal(t, 0, nk.groupUpdates)
+			assert.Equal(t, "old rules", storedRules(t, nk.rulesRPCNakama, gid))
 		})
 	}
 
