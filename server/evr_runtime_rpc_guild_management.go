@@ -161,7 +161,29 @@ func GuildGroupUpdateRPC(ctx context.Context, logger runtime.Logger, db *sql.DB,
 	}
 
 	if req.Metadata != nil {
-		if err := saveGroupMetadata(ctx, nk, req.GroupID, req.Metadata); err != nil {
+		// The request replaces the stored metadata whole, as it always has, but
+		// under the guild's lock and against the value stored now: the server-owned
+		// keys and the inheritance filters a client did not send are taken from it,
+		// not from the copy read before the checks above.
+		sent := *req.Metadata
+		filtersSent := inheritanceFiltersProvided(payload)
+		var invalid error
+		if _, err := guildMetadataUpdate(ctx, nk, req.GroupID, func(md *GroupMetadata) error {
+			next := sent
+			next.GuildID = md.GuildID
+			next.OwnerID = md.OwnerID
+			if !filtersSent {
+				next.SuspensionInheritanceFilters = retainedInheritanceFilters(md.SuspensionInheritanceFilters, next.SuspensionInheritanceGroupIDs)
+			}
+			if invalid = next.ValidateSuspensionInheritanceFilters(); invalid != nil {
+				return invalid
+			}
+			*md = next
+			return nil
+		}); err != nil {
+			if invalid != nil {
+				return "", runtime.NewError(invalid.Error(), 3)
+			}
 			return "", runtime.NewError("failed to save metadata", 13)
 		}
 	}
@@ -208,13 +230,10 @@ func GuildGroupRolesUpdateRPC(ctx context.Context, logger runtime.Logger, db *sq
 		return "", runtime.NewError("permission denied: only a guild admin can update roles", 7)
 	}
 
-	gg.GroupMetadata.RoleMap = req.Roles
-
-	_nk, ok := nk.(*RuntimeGoNakamaModule)
-	if !ok {
-		return "", runtime.NewError("internal error", 13)
-	}
-	if err := GroupMetadataSave(ctx, _nk.db, req.GroupID, &gg.GroupMetadata); err != nil {
+	if _, err := guildMetadataUpdate(ctx, nk, req.GroupID, func(md *GroupMetadata) error {
+		md.RoleMap = req.Roles
+		return nil
+	}); err != nil {
 		return "", runtime.NewError("failed to save role map", 13)
 	}
 
@@ -285,12 +304,10 @@ func GuildGroupTransferOwnershipRPC(ctx context.Context, logger runtime.Logger, 
 	}
 
 	// Update the owner in metadata.
-	gg.GroupMetadata.OwnerID = req.NewOwnerID
-	_nk, ok := nk.(*RuntimeGoNakamaModule)
-	if !ok {
-		return "", runtime.NewError("internal error", 13)
-	}
-	if err := GroupMetadataSave(ctx, _nk.db, req.GroupID, &gg.GroupMetadata); err != nil {
+	if _, err := guildMetadataUpdate(ctx, nk, req.GroupID, func(md *GroupMetadata) error {
+		md.OwnerID = req.NewOwnerID
+		return nil
+	}); err != nil {
 		return "", runtime.NewError("failed to update owner in metadata", 13)
 	}
 

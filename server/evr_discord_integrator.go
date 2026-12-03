@@ -973,7 +973,17 @@ func (d *DiscordIntegrator) guildSync(ctx context.Context, logger *zap.Logger, g
 		return fmt.Errorf("error loading guild group: %w", err)
 	}
 
-	gg.OwnerID = ownerUserID
+	// The owner is metadata, so it is written under the guild's lock, and the
+	// group stored below carries the result rather than a stale copy of it.
+	md, err := guildMetadataUpdate(ctx, d.nk, groupID, func(md *GroupMetadata) error {
+		md.OwnerID = ownerUserID
+		return nil
+	})
+	if err != nil {
+		logger.Error("Error storing guild group owner", zap.Error(err))
+		return fmt.Errorf("error storing guild group owner: %w", err)
+	}
+	gg.GroupMetadata = *md
 	// RulesText is set by guild admins through the guild/group/update RPC and is
 	// never derived from Discord. Only the legacy placeholder is erased here.
 	migrateRulesText(gg.State)

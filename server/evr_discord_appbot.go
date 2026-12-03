@@ -1234,13 +1234,11 @@ func (d *DiscordAppBot) RegisterSlashCommands() error {
 
 			// Set the command channel in the guild group metadata
 
-			if md, err := GuildGroupLoad(ctx, nk, groupID); err != nil {
-				return fmt.Errorf("failed to load guild group metadata: %w", err)
-			} else {
+			if _, err := guildMetadataUpdate(ctx, nk, groupID, func(md *GroupMetadata) error {
 				md.CommandChannelID = i.ChannelID
-				if err := GuildGroupStore(ctx, nk, d.guildGroupRegistry, md); err != nil {
-					return fmt.Errorf("failed to save guild group metadata: %w", err)
-				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("failed to save guild group metadata: %w", err)
 			}
 
 			if err := editInteractionResponse(s, i, "Command channel set to this channel."); err != nil {

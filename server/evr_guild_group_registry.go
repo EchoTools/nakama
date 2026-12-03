@@ -63,8 +63,11 @@ func NewGuildGroupRegistry(ctx context.Context, logger runtime.Logger, nk runtim
 			if firstRun {
 				firstRun = false
 				for _, gg := range registry.GuildGroups() {
-					// Store the guild groups back to ensure all the fields are set.
-					if err := nk.GroupUpdate(ctx, gg.IDStr(), "", "", "", "", "", "", gg.Group.Open.Value, gg.MarshalMap(), int(gg.Group.MaxCount)); err != nil {
+					// Store the guild groups back to ensure all the fields are set: a
+					// no-op change, so the save writes every field of the stored
+					// metadata once. It goes through the guild's lock like every other
+					// metadata write.
+					if _, err := guildMetadataUpdate(ctx, nk, gg.IDStr(), func(*GroupMetadata) error { return nil }); err != nil {
 						logger.WithField("error", err).Warn("Error updating guild group")
 						continue
 					}
