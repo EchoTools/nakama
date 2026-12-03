@@ -696,11 +696,71 @@ func (d *DiscordAppBot) handleAllocateMatch(ctx context.Context, logger runtime.
 		if strings.Contains(err.Error(), "bad request: feature not supported") {
 			err = NewLobbyErrorf(BadRequest, "required features not supported")
 		}
-		logger.Warn("Failed to allocate game server", zap.Error(err), zap.Any("settings", settings))
+		LogWarn(logger, "Failed to allocate game server", zap.Error(err), zap.Any("settings", settings))
 		return nil, 0, fmt.Errorf("failed to allocate game server: %w", err)
 	}
 
 	return label, rtt, nil
+}
+
+// matchTeamAlignments returns the TeamAlignments a /create match is seeded with, and the
+// alignment its party followers are reserved on (memberAlignment, for
+// getOnlinePartyReservations).
+//
+// For social modes, use TeamUnassigned. For competitive modes, use the requested role
+// (spectator keeps the creator off a team) or default to TeamBlue when no role was specified.
+// The requested role belongs to the CREATOR, not to their party. `role:spectator` means "put
+// me in the stands"; it does not mean the three friends who came with them also came to
+// watch. The comment this replaces said as much -- "spectator keeps the creator off a team" --
+// while the loop below stamped it on everyone.
+//
+// It only became reachable once /create started resolving party members at all, so there was
+// never a symptom to notice.
+//
+// One case is left unseeded: a solo creator who asks for "any" on a public arena or combat
+// match gets no creator entry, so the join-time balance picks their team. That is what "any"
+// means on a public match. The Blue pin overrode the Orange seat that backfill had given a solo
+// creator, and split a public combat match 4 vs 2. A creator with a party keeps the Blue
+// pin for the whole party: the join balance places each entrant on its own, so an unpinned
+// party would be split across teams.
+func matchTeamAlignments(mode evr.Symbol, role TeamIndex, userID string, partyUserIDs []string) (map[string]int, int) {
+	creatorAlignment := evr.TeamUnassigned
+	memberAlignment := evr.TeamUnassigned
+	seedCreator := true
+
+	soloCreator := true
+	for _, memberUserID := range partyUserIDs {
+		if memberUserID != userID {
+			soloCreator = false
+			break
+		}
+	}
+	isPublic := mode == evr.ModeArenaPublic || mode == evr.ModeCombatPublic
+
+	if mode == evr.ModeArenaPrivate || mode == evr.ModeArenaPublic ||
+		mode == evr.ModeCombatPrivate || mode == evr.ModeCombatPublic {
+		memberAlignment = evr.TeamBlue
+		switch {
+		case role == Spectator:
+			creatorAlignment = evr.TeamSpectator
+		case role == AnyTeam && isPublic && soloCreator:
+			seedCreator = false
+		default:
+			creatorAlignment = evr.TeamBlue
+		}
+	}
+
+	teamAlignments := make(map[string]int, len(partyUserIDs))
+	for _, memberUserID := range partyUserIDs {
+		if memberUserID == userID {
+			if seedCreator {
+				teamAlignments[memberUserID] = creatorAlignment
+			}
+			continue
+		}
+		teamAlignments[memberUserID] = memberAlignment
+	}
+	return teamAlignments, memberAlignment
 }
 
 func (d *DiscordAppBot) handleCreateMatch(ctx context.Context, logger runtime.Logger, userID, guildID, region string, mode, level evr.Symbol, startTime time.Time, partyUserIDs []string, role TeamIndex) (l *MatchLabel, latencyMillis int, err error) {
@@ -744,7 +804,7 @@ func (d *DiscordAppBot) handleCreateMatch(ctx context.Context, logger runtime.Lo
 		if maxPlayers, ok := group.CreateCommandMaxPlayersByMode[mode.String()]; ok && maxPlayers > 0 {
 			count, err := d.nk.StreamCount(StreamModeGuildGroup, groupID, "", mode.String())
 			if err != nil {
-				logger.Warn("Failed to get player count for mode", zap.String("mode", mode.String()), zap.Error(err))
+				LogWarn(logger, "Failed to get player count for mode", zap.String("mode", mode.String()), zap.Error(err))
 			} else if count >= maxPlayers {
 				return nil, 0, status.Errorf(codes.FailedPrecondition,
 					"there are already %d players in %s — the matchmaker will find you a game faster than /create. Use the queue instead!",
@@ -823,37 +883,8 @@ func (d *DiscordAppBot) handleCreateMatch(ctx context.Context, logger runtime.Lo
 		return nil, 0, fmt.Errorf("no servers within %dms of your location. Your best server has %dms latency", MaxRegionPingMs, minLatencyMs)
 	}
 
-	// Create team alignments for party members to ensure they join the same team.
-	// For social modes, use TeamUnassigned. For competitive modes, use the
-	// requested role (spectator keeps the creator off a team) or default to
-	// TeamBlue when no role was specified.
-	// The requested role belongs to the CREATOR, not to their party. `role:spectator`
-	// means "put me in the stands"; it does not mean the three friends who came with
-	// them also came to watch. The comment this replaces said as much -- "spectator
-	// keeps the creator off a team" -- while the loop below stamped it on everyone.
-	//
-	// It only became reachable once /create started resolving party members at all,
-	// so there was never a symptom to notice.
-	creatorAlignment := evr.TeamUnassigned
-	memberAlignment := evr.TeamUnassigned
-	if mode == evr.ModeArenaPrivate || mode == evr.ModeArenaPublic ||
-		mode == evr.ModeCombatPrivate || mode == evr.ModeCombatPublic {
-		memberAlignment = evr.TeamBlue
-		if role == Spectator {
-			creatorAlignment = evr.TeamSpectator
-		} else {
-			creatorAlignment = evr.TeamBlue
-		}
-	}
-
-	teamAlignments := make(map[string]int, len(partyUserIDs))
-	for _, memberUserID := range partyUserIDs {
-		if memberUserID == userID {
-			teamAlignments[memberUserID] = creatorAlignment
-			continue
-		}
-		teamAlignments[memberUserID] = memberAlignment
-	}
+	// Seed team alignments for the creator and party members. See matchTeamAlignments.
+	teamAlignments, memberAlignment := matchTeamAlignments(mode, role, userID, partyUserIDs)
 
 	// Hold slots for online party members against backfill (RESV-1). The creator
 	// joins directly via the normal join race, so only followers need a reservation
@@ -947,6 +978,9 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 		if i == nil {
 			return errors.New(content)
 		}
+		if d.dg == nil {
+			return errors.New("discord session is nil")
+		}
 		if i.Type == discordgo.InteractionApplicationCommand {
 			return editInteractionResponse(d.dg, i, content)
 		}
@@ -956,6 +990,9 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 	respondEmbed := func(embeds []*discordgo.MessageEmbed, components []discordgo.MessageComponent) error {
 		if i == nil {
 			return nil
+		}
+		if d.dg == nil {
+			return errors.New("discord session is nil")
 		}
 		if i.Type == discordgo.InteractionApplicationCommand {
 			_, err := d.dg.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{
@@ -1036,6 +1073,11 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 		return errors.New("You must be a guild enforcer or global operator to use this command")
 	}
 
+	// The channels this handler actually posted this enforcement to (the source
+	// guild's notice, then its audit summary). A guild that inherits it is told
+	// everywhere else, never twice in one of these (#818).
+	var postedChannelIDs []string
+
 	if isEnforcer || isGlobalOperator {
 		// Kick the player if this is not a voiding action
 		if !voidActiveSuspensions {
@@ -1047,6 +1089,7 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 			return fmt.Errorf("failed to read storage: %w", err)
 		}
 
+		var addedRecord *GuildEnforcementRecord
 		if addSuspension {
 			// Add a new record
 			actions = append(actions, fmt.Sprintf("suspension expires <t:%d:R>", suspensionExpiry.UTC().Unix()))
@@ -1054,6 +1097,7 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 			// This enforce flow is operator-initiated, not report-initiated, so no reporter is known.
 			record := journal.AddRecordWithOptions(groupID, callerUserID, caller.User.ID, userNotice, notes, "", requireCommunityValues, allowPrivateLobbies, false, suspensionDuration, "", "", "")
 			recordsByGroupID[groupID] = append(recordsByGroupID[groupID], record)
+			addedRecord = &record
 
 			// Send DM notification to the user
 			guildName := ""
@@ -1068,20 +1112,20 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 				// Common failures: user has DMs disabled, blocked bot, or left shared servers.
 				// The enforcement action still applies, and users can check /whoami for details.
 				// Failed attempts are tracked in metrics and notification status for review.
-				logger.Warn("Failed to send enforcement notification DM", zap.Error(err), zap.String("user_id", target.ID))
+				LogWarn(logger, "Failed to send enforcement notification DM", zap.Error(err), zap.String("user_id", target.ID))
 			}
 			// Update the record with notification status (tracks both success and failure)
 			if updateErr := journal.UpdateRecordNotificationStatus(groupID, record.ID, sent); updateErr != nil {
-				logger.Warn("Failed to update notification status", zap.Error(updateErr))
+				LogWarn(logger, "Failed to update notification status", zap.Error(updateErr))
 			}
 			// Save the updated journal with notification status
 			if err := StorableWrite(ctx, nk, targetUserID, journal); err != nil {
-				logger.Warn("Failed to save journal after notification update", zap.Error(err))
+				LogWarn(logger, "Failed to save journal after notification update", zap.Error(err))
 			}
 
 			// Record metrics for this enforcement action
 			if err := RecordEnforcementMetrics(ctx, nk, record, sent); err != nil {
-				logger.Warn("Failed to record enforcement metrics", zap.Error(err))
+				LogWarn(logger, "Failed to record enforcement metrics", zap.Error(err))
 			}
 
 		} else if voidActiveSuspensions {
@@ -1119,7 +1163,7 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 					// Record voiding to public enforcement log if enabled
 					// Record voiding metrics
 					if err := RecordVoidingMetrics(ctx, nk, currentGroupID, targetUserID); err != nil {
-						logger.Warn("Failed to record voiding metrics", zap.Error(err))
+						LogWarn(logger, "Failed to record voiding metrics", zap.Error(err))
 					}
 				}
 			}
@@ -1129,118 +1173,58 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 			return fmt.Errorf("failed to write storage: %w", err)
 		}
 
+		// Tell the guilds that inherit this suspension (#818), once the source
+		// guild's own posts below (the notice, the audit summary) are out, failed or
+		// skipped, skipping the channels they actually went to. Deferred so every
+		// return path below reaches it; it posts asynchronously and never holds
+		// this handler.
+		if addedRecord != nil {
+			defer func() {
+				d.notifyInheritingGuilds(ctx, RuntimeLoggerToZapLogger(logger), gg, *addedRecord, targetUserID, target.ID, postedChannelIDs)
+			}()
+		}
+
 		if gg.EnforcementNoticeChannelID != "" {
 			profile, err := EVRProfileLoad(ctx, nk, targetUserID)
 			if err != nil {
 				return fmt.Errorf("failed to load account metadata: %w", err)
 			}
 
-			title := "Kicked Player"
-			if len(voids) > 0 {
-				title = "Voided Suspension(s)"
-			} else if len(recordsByGroupID) > 0 {
-				title = fmt.Sprintf("Suspension: *%s*", Query.QuoteStringValue(profile.GetGroupIGN(groupID)))
-			}
 			targetDN := profile.GetGroupIGN(groupID)
-			targetDN = EscapeDiscordMarkdown(targetDN)
 			callerDN := caller.DisplayName()
 			if callerDN == "" {
 				callerDN = caller.User.Username
 			}
-			descParts := []string{fmt.Sprintf("%s (<@!%s>)", targetDN, target.ID)}
-			if allowPrivateLobbies {
-				descParts = append(descParts, "✅ **Private lobbies: allowed**")
-			} else {
-				descParts = append(descParts, "🚫 **Private lobbies: not allowed**")
-			}
-
-			embed := &discordgo.MessageEmbed{
-				Author: &discordgo.MessageEmbedAuthor{
-					Name:    fmt.Sprintf("%s (%s)", callerDN, caller.User.Username),
-					IconURL: caller.AvatarURL(""),
-				},
-				Title:       title,
-				Description: strings.Join(descParts, "\n"),
-				Color:       0x9656ce,
-				Fields:      []*discordgo.MessageEmbedField{},
-				Footer: &discordgo.MessageEmbedFooter{
-					Text: "Confidential. Do not share.",
-				},
-			}
-			if len(recordsByGroupID) == 0 {
-				// this is just a kick.
-				parts := []string{
-					fmt.Sprintf("<t:%d:R> by <@!%s>:", time.Now().UTC().Unix(), caller.User.ID),
-					fmt.Sprintf("- `%s`", userNotice),
-				}
-				if notes != "" && !gg.RestrictEnforcerNoteVisibility {
-					parts = append(parts,
-						fmt.Sprintf("- *%s*", notes),
-					)
-				}
-				embed.Fields = append(embed.Fields, &discordgo.MessageEmbedField{
-					Name:   "Kick Details",
-					Value:  strings.Join(parts, "\n"),
-					Inline: true,
-				})
-			}
-
-			for gID, records := range recordsByGroupID {
-				if len(records) == 0 {
-					continue
-				}
-				// Get the group name
-				gn := gID
-				if gg := d.guildGroupRegistry.Get(gID); gg != nil {
-					gn = gg.Name()
-				}
-
-				// Create a field for each group
-				// Show enforcer ID in enforcement notice channel; hide notes when toggle restricts visibility
-				showNotes := !gg.RestrictEnforcerNoteVisibility
-				field := createSuspensionDetailsEmbedField(gn, records, voids, true, showNotes, true, gID, "", false)
-				embed.Fields = append(embed.Fields, field)
-			}
-
-			// Add enforcement buttons for suspension records
-			var components []discordgo.MessageComponent
-			if len(recordsByGroupID) > 0 && len(voids) == 0 {
-				// Only add buttons if there are active suspensions (not voids)
-				for _, records := range recordsByGroupID {
-					for _, record := range records {
-						// Create buttons for each record
-						buttons := []discordgo.MessageComponent{
-							&discordgo.Button{
-								Label:    "Edit",
-								Style:    discordgo.PrimaryButton,
-								CustomID: fmt.Sprintf("enf:e:%s:%s:%s", record.ID, i.GuildID, target.ID),
-							},
-							&discordgo.Button{
-								Label:    "Void",
-								Style:    discordgo.DangerButton,
-								CustomID: fmt.Sprintf("enf:v:%s:%s:%s", record.ID, i.GuildID, target.ID),
-							},
-						}
-						components = append(components, &discordgo.ActionsRow{
-							Components: buttons,
-						})
-						break // Only add buttons for the first record to avoid clutter
+			embed, components := buildEnforcementNotice(enforcementNoticeInput{
+				ActorName:           callerDN,
+				ActorUsername:       caller.User.Username,
+				ActorIconURL:        caller.AvatarURL(""),
+				ActorDiscordID:      caller.User.ID,
+				TargetIGN:           targetDN,
+				TargetDiscordID:     target.ID,
+				UserNotice:          userNotice,
+				Notes:               notes,
+				RestrictNotes:       gg.RestrictEnforcerNoteVisibility,
+				AllowPrivateLobbies: allowPrivateLobbies,
+				GuildID:             i.GuildID,
+				GroupID:             groupID,
+				RecordsByGroupID:    recordsByGroupID,
+				Voids:               voids,
+				GroupName: func(gID string) string {
+					if g := d.guildGroupRegistry.Get(gID); g != nil {
+						return g.Name()
 					}
-					break // Only process first group
-				}
-			}
-
-			_, err = d.dg.ChannelMessageSendComplex(gg.EnforcementNoticeChannelID, &discordgo.MessageSend{
-				Embed:           embed,
-				Components:      components,
-				AllowedMentions: &discordgo.MessageAllowedMentions{},
+					return ""
+				},
+				Now: time.Now(),
 			})
-			if err != nil {
+			if err := sendEnforcementNotice(ctx, channelPoster{dg: d.dg, override: d.sendChannelMessageFn}, gg.EnforcementNoticeChannelID, embed, components); err != nil {
 				logger.WithFields(map[string]interface{}{
 					"error": err,
 				}).Error("Failed to send enforcement notice")
+			} else if gg.EnforcementNoticeChannelID != "" {
+				postedChannelIDs = append(postedChannelIDs, gg.EnforcementNoticeChannelID)
 			}
-
 			// Send the same embed to the moderator as an ephemeral response
 			if i != nil {
 				err = respondEmbed([]*discordgo.MessageEmbed{embed}, components)
@@ -1324,7 +1308,7 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 				<-time.After(time.Second * 5)
 				// Just disconnect the user, wholesale
 				if count, err := DisconnectUserID(ctx, d.nk, targetUserID, true, true, false); err != nil {
-					logger.Warn("Failed to disconnect user", zap.Error(err))
+					LogWarn(logger, "Failed to disconnect user", zap.Error(err))
 				} else if count > 0 {
 					_, _ = d.LogAuditMessage(ctx, groupID, fmt.Sprintf("%s disconnected player %s (%s) from login/match service (%d sessions).", caller.Mention(), target.Mention(), EscapeDiscordMarkdown(target.Username), count), false)
 				}
@@ -1336,7 +1320,10 @@ func (d *DiscordAppBot) kickPlayer(logger runtime.Logger, i *discordgo.Interacti
 		}
 	}
 
-	_, _ = d.LogAuditMessage(ctx, groupID, fmt.Sprintf("%s's `kick-player` actions summary for %s (%s):\n %s", caller.Mention(), target.Mention(), EscapeDiscordMarkdown(target.Username), strings.Join(actions, ";\n ")), false)
+	// A nil message means nothing was posted (no audit channel, or the post failed).
+	if auditMsg, err := d.LogAuditMessage(ctx, groupID, fmt.Sprintf("%s's `kick-player` actions summary for %s (%s):\n %s", caller.Mention(), target.Mention(), EscapeDiscordMarkdown(target.Username), strings.Join(actions, ";\n ")), false); err == nil && auditMsg != nil && auditMsg.ChannelID != "" {
+		postedChannelIDs = append(postedChannelIDs, auditMsg.ChannelID)
+	}
 
 	if i != nil && !sentEmbedResponse {
 		return respondContent(fmt.Sprintf("[%d sessions found]%s\n%s", cnt, timeoutMessage, strings.Join(actions, "\n")))
