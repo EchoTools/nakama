@@ -24,6 +24,7 @@ import (
 	"github.com/heroiclabs/nakama-common/runtime"
 	"github.com/heroiclabs/nakama/v3/server/evr"
 	"go.uber.org/zap"
+	"golang.org/x/mod/semver"
 )
 
 const MINIMUM_NATIVE_SERVER_VERSION = "2.0.0"
@@ -222,9 +223,9 @@ func (p *EvrPipeline) gameserverRegistrationRequest(logger *zap.Logger, session 
 	if uuid.FromStringOrNil(request.LoginSessionId) != uuid.Nil {
 		isNative = true
 		logger.Info("Game server registration request", zap.String("login_session_id", loginSessionID.String()), zap.Uint64("server_id", serverID), zap.String("internal_ip", internalIP.String()), zap.Uint16("port", externalPort), zap.String("region", regionHash.String()), zap.String("version_lock", versionLock.String()), zap.Uint32("time_step_usecs", request.TimeStepUsecs), zap.String("version", request.Version))
-		if request.Version < MINIMUM_NATIVE_SERVER_VERSION {
-			logger.Warn("Game server version is below minimum required version", zap.String("version", request.Version), zap.String("minimum_version", MINIMUM_NATIVE_SERVER_VERSION))
-			return errFailedRegistration(session, logger, fmt.Errorf("game server version is below minimum required version: %s < %s", request.Version, MINIMUM_NATIVE_SERVER_VERSION), evr.BroadcasterRegistration_Unknown)
+		if err := checkNativeServerVersion(request.Version); err != nil {
+			logger.Warn("Game server version refused", zap.String("version", request.Version), zap.String("minimum_version", MINIMUM_NATIVE_SERVER_VERSION), zap.Error(err))
+			return errFailedRegistration(session, logger, err, evr.BroadcasterRegistration_Unknown)
 		}
 
 		// Get the login session ID
@@ -251,6 +252,7 @@ func (p *EvrPipeline) gameserverRegistrationRequest(logger *zap.Logger, session 
 	if !ok {
 		return fmt.Errorf("session parameters not provided")
 	}
+	applyRegistrationMessage(params, request)
 
 	userIDStr := session.userID.String()
 
@@ -291,7 +293,7 @@ func (p *EvrPipeline) gameserverRegistrationRequest(logger *zap.Logger, session 
 		}
 
 		// Parse the external port
-		if p, err := strconv.Atoi(parts[1]); err != nil {
+		if p, err := strconv.ParseUint(parts[1], 10, 16); err != nil {
 			return errFailedRegistration(session, logger, fmt.Errorf("invalid external port: %s", parts[1]), evr.BroadcasterRegistration_Unknown)
 		} else {
 			externalPort = uint16(p)
@@ -338,6 +340,7 @@ func (p *EvrPipeline) gameserverRegistrationRequest(logger *zap.Logger, session 
 
 	// Create the broadcaster config
 	config := NewGameServerPresence(session.UserID(), session.id, serverID, internalIP, externalIP, externalPort, hostingGroupIDs, defaultRegion, regionCodes, versionLock, params.serverTags, params.supportedFeatures, request.TimeStepUsecs, ipInfo, params.geoHashPrecision, isNative, request.Version)
+	config.InstalledLevels = installedLevelsFromRegistration(request.InstalledLevels)
 
 	logger = logger.With(zap.String("internal_ip", internalIP.String()), zap.String("external_ip", externalIP.String()), zap.Uint16("port", externalPort))
 
@@ -349,12 +352,17 @@ func (p *EvrPipeline) gameserverRegistrationRequest(logger *zap.Logger, session 
 
 	// Validate connectivity to the game server.
 	isAlive := false
+	var (
+		pingRTT      time.Duration
+		pingAttempts int
+	)
 
 	if !hasNoValidation {
 		// Check if the broadcaster is available
 		retries := 3
 		var rtt time.Duration
 		for range retries {
+			pingAttempts++
 			rtt, err = BroadcasterHealthcheck(p.internalIP, serverProbeTarget(config.Endpoint), int(config.Endpoint.Port), 500*time.Millisecond)
 			if err != nil {
 				time.Sleep(500 * time.Millisecond)
@@ -362,6 +370,7 @@ func (p *EvrPipeline) gameserverRegistrationRequest(logger *zap.Logger, session 
 			}
 			if rtt >= 0 {
 				isAlive = true
+				pingRTT = rtt
 				break
 			}
 		}
@@ -500,10 +509,78 @@ func (p *EvrPipeline) gameserverRegistrationRequest(logger *zap.Logger, session 
 	if err != nil {
 		logger.Warn("Failed to create protobuf registration success message", zap.Error(err))
 		// Fall back to legacy only
-		return session.SendEvrUnrequire(evr.NewBroadcasterRegistrationSuccess(config.ServerID, config.Endpoint.ExternalIP))
+		if err := session.SendEvrUnrequire(evr.NewBroadcasterRegistrationSuccess(config.ServerID, config.Endpoint.ExternalIP)); err != nil {
+			return err
+		}
+		logGameServerRegistered(logger, config, pingRTT, pingAttempts, hasNoValidation)
+		return nil
 	}
 
-	return session.SendEvrUnrequire(protobufMsg, evr.NewBroadcasterRegistrationSuccess(config.ServerID, config.Endpoint.ExternalIP))
+	if err := session.SendEvrUnrequire(protobufMsg, evr.NewBroadcasterRegistrationSuccess(config.ServerID, config.Endpoint.ExternalIP)); err != nil {
+		return err
+	}
+	logGameServerRegistered(logger, config, pingRTT, pingAttempts, hasNoValidation)
+	return nil
+}
+
+// applyRegistrationMessage overlays the registration message onto the session
+// parameters parsed from the server's WebSocket URL. A value set in the message
+// wins. An unset (zero) value leaves the URL parameter standing, so a server that
+// does not send fields 10-19 keeps its URL configuration. Proto3 scalars cannot
+// tell zero from unset, so debug, verbose and geo_precision can be turned on or
+// set from the message but not forced off or to zero over a URL value.
+// Message values go through the same patterns and length caps as the URL values.
+func applyRegistrationMessage(params *SessionParameters, msg *rtapi.GameServerRegistrationMessage) {
+	if regions := sanitizeList(msg.Regions, 32, regionPattern); len(regions) > 0 {
+		params.serverRegions = regions
+	}
+	if guilds := sanitizeList(msg.Guilds, 32, guildPattern); len(guilds) > 0 {
+		params.serverGuilds = guilds
+	}
+	if tags := sanitizeList(msg.Tags, 32, tagsPattern); len(tags) > 0 {
+		params.serverTags = tags
+	}
+	if features := sanitizeList(msg.Features, 32, featurePattern); len(features) > 0 {
+		params.supportedFeatures = features
+	}
+	if requires := sanitizeList(msg.Requires, 32, featurePattern); len(requires) > 0 {
+		params.requiredFeatures = requires
+	}
+	// A required feature is also a supported one (see session_ws.go), whichever source it came from.
+	for _, f := range params.requiredFeatures {
+		if !slices.Contains(params.supportedFeatures, f) {
+			params.supportedFeatures = append(params.supportedFeatures, f)
+		}
+	}
+	slices.Sort(params.supportedFeatures)
+
+	if v := sanitizeQueryValue(msg.DefaultRegion, 32, regionPattern); v != "" {
+		params.defaultRegion = v
+	}
+	if msg.GeoPrecision != 0 {
+		params.geoHashPrecision = min(max(int(msg.GeoPrecision), 0), 12)
+	}
+	if v := sanitizeQueryValue(msg.ServerAddress, 64, nil); v != "" {
+		params.externalServerAddr = v
+	}
+	if msg.Debug {
+		params.enableAllRemoteLogs = true
+	}
+	if msg.Verbose {
+		params.relayOutgoing = true
+	}
+}
+
+// installedLevelsFromRegistration converts the CSymbol64 level hashes from the registration message.
+func installedLevelsFromRegistration(levels []uint64) []evr.Symbol {
+	if len(levels) == 0 {
+		return nil
+	}
+	out := make([]evr.Symbol, 0, len(levels))
+	for _, l := range levels {
+		out = append(out, evr.Symbol(l))
+	}
+	return out
 }
 
 // buildRegionCodes constructs the region codes list and determines the default region.
@@ -948,4 +1025,51 @@ func GameServerBySessionID(nk runtime.NakamaModule, sessionID uuid.UUID) (MatchI
 		return MatchID{}, nil, err
 	}
 	return matchID, presence, nil
+}
+
+// checkNativeServerVersion admits a game server whose version has semver precedence at or above
+// MINIMUM_NATIVE_SERVER_VERSION (semver.org §9, §11: a pre-release sorts below its release). A leading "v" is
+// accepted; a version that is not valid semver is refused.
+func checkNativeServerVersion(version string) error {
+	v := version
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	core, _, _ := strings.Cut(strings.SplitN(v, "+", 2)[0], "-")
+	// x/mod/semver also accepts the shorthands vMAJOR and vMAJOR.MINOR; semver.org does not.
+	if !semver.IsValid(v) || strings.Count(core, ".") != 2 {
+		return fmt.Errorf("game server version %q is not a valid semantic version", version)
+	}
+	if semver.Compare(v, "v"+MINIMUM_NATIVE_SERVER_VERSION) < 0 {
+		return fmt.Errorf("game server version is below minimum required version: %s < %s", version, MINIMUM_NATIVE_SERVER_VERSION)
+	}
+	return nil
+}
+
+// logGameServerRegistered records one Info line for every successful game server
+// registration, validated or not, once the success reply has been sent. Before it,
+// a validated registration logged nothing at all, so "when did this server
+// register, from where, and how long did the ping take" had no record.
+// pingAttempts is how many healthchecks it took (0 when validation was skipped).
+// The endpoints carry the port; the caller's logger already has a "port" field, so
+// none is added here and the line never repeats a key. The initial parking match is
+// created asynchronously and can still fail after this line.
+func logGameServerRegistered(logger *zap.Logger, config *GameServerPresence, pingRTT time.Duration, pingAttempts int, validationSkipped bool) {
+	logger.Info("Game server registered",
+		zap.Uint64("server_id", config.ServerID),
+		zap.String("operator_id", config.OperatorID.String()),
+		zap.String("internal_endpoint", endpointString(config.Endpoint.InternalIP, config.Endpoint.Port)),
+		zap.String("external_endpoint", endpointString(config.Endpoint.ExternalIP, config.Endpoint.Port)),
+		zap.Duration("ping_rtt", pingRTT),
+		zap.Int("ping_attempts", pingAttempts),
+		zap.Bool("validation_skipped", validationSkipped),
+	)
+}
+
+// endpointString is ip:port, or "" when there is no ip (a nil net.IP prints "<nil>").
+func endpointString(ip net.IP, port uint16) string {
+	if ip == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d", ip, port)
 }

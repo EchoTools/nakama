@@ -8,7 +8,6 @@ import (
 	"hash/fnv"
 	"net/url"
 	"reflect"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -293,17 +292,8 @@ func MatchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime
 				return "", fmt.Errorf("failed to unmarshal match label: %w", err)
 			}
 
-			// Remove sensitive data
-			if label.GameServer != nil {
-				label.GameServer.Latitude = 0
-				label.GameServer.Longitude = 0
-				label.GameServer.ServerID = 0
-				label.GameServer.Endpoint = evr.Endpoint{}
-			}
-			for i, p := range label.Players {
-				p.ClientIP = ""
-				label.Players[i] = p
-			}
+			// Remove player location, then build the public view from the redacted label.
+			label = label.RedactPlayerLocation()
 
 			if label.LobbyType == UnassignedLobby && label.GameServer != nil {
 				for _, id := range label.GameServer.GroupIDs {
@@ -763,8 +753,28 @@ type ServiceStatusService struct {
 }
 
 // the this format is for the `/status/services,news?env=live&projectid=rad14` request
+//
+// With ?components=auth the response is instead {"services": <the response
+// below, unchanged>, "components": {"auth": {"status", "reason"}}}.
 func (h *RPCHandler) ServiceStatusRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
+	response, err := h.serviceStatusResponse(ctx, nk)
+	if err != nil {
+		return "", err
+	}
 
+	requested := requestedStatusComponents(ctx)
+	if len(requested) == 0 {
+		return response, nil
+	}
+
+	var pinger dbPinger // stays a nil interface when db is nil
+	if db != nil {
+		pinger = db
+	}
+	return h.serviceStatusWithRequestedComponents(ctx, logger, pinger, response, requested)
+}
+
+func (h *RPCHandler) serviceStatusResponse(ctx context.Context, nk runtime.NakamaModule) (string, error) {
 	if cachedResponse, _, found := h.responseCache.Get("server-status"); found {
 		return cachedResponse.(string), nil
 	}
@@ -1038,10 +1048,10 @@ func PrepareMatchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk 
 		return "", runtime.NewError("Failed to get match label", StatusNotFound)
 	}
 
-	// Operators may signal their own game servers.
-	// Otherwise, the game server must host for the guild.
-	if label.GameServer.OperatorID.String() != userID && !slices.Contains(label.GameServer.GroupIDs, uuid.FromStringOrNil(groupID)) {
-		return "", runtime.NewError("game server does not host for that guild.", StatusPermissionDenied)
+	// Same rule as match/allocate: allocator in the target guild (above) and in a
+	// guild the server hosts for, unless a global operator or the server's operator.
+	if err := requireAllocatorForServer(ctx, logger, nk, userID, groupID, label, isGlobalOperator); err != nil {
+		return "", err
 	}
 
 	if request.SpawnedBy != "" {
@@ -1618,7 +1628,7 @@ func AccountSearchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk
 				case "display_name":
 					request.DisplayNamePattern = v[0]
 				case "limit":
-					limit, err := strconv.ParseUint(v[0], 10, 64)
+					limit, err := strconv.ParseUint(v[0], 10, 31)
 					if err != nil {
 						return "", runtime.NewError("invalid limit", StatusInvalidArgument)
 					}
@@ -2262,7 +2272,7 @@ func AdminPlayerRenameRPC(ctx context.Context, logger runtime.Logger, db *sql.DB
 	// Check if the caller is a global operator (Moderator+)
 	isModerator, err := CheckSystemGroupMembership(ctx, db, callerID, GroupGlobalOperators)
 	if err != nil {
-		logger.Error("Failed to check moderator status", zap.Error(err))
+		LogError(logger, "Failed to check moderator status", zap.Error(err))
 		return "", runtime.NewError("Failed to check permissions", StatusInternalError)
 	}
 
@@ -2295,7 +2305,7 @@ func AdminPlayerRenameRPC(ctx context.Context, logger runtime.Logger, db *sql.DB
 	// Get the current account to retrieve the old display name
 	account, err := nk.AccountGetId(ctx, targetUserID)
 	if err != nil {
-		logger.Error("Failed to get account", zap.Error(err))
+		LogError(logger, "Failed to get account", zap.Error(err))
 		return "", runtime.NewError("Failed to get target user account", StatusNotFound)
 	}
 
@@ -2303,18 +2313,18 @@ func AdminPlayerRenameRPC(ctx context.Context, logger runtime.Logger, db *sql.DB
 
 	// Update the display name
 	if err := nk.AccountUpdateId(ctx, targetUserID, "", nil, sanitizedName, "", "", "", ""); err != nil {
-		logger.Error("Failed to update display name", zap.Error(err))
+		LogError(logger, "Failed to update display name", zap.Error(err))
 		return "", runtime.NewError("Failed to update display name", StatusInternalError)
 	}
 
 	// Also update the EVRProfile active group's in-game name so the change is durable and
 	// not overwritten by Discord/member syncs.
 	if evrProfile, err := EVRProfileLoad(ctx, nk, targetUserID); err != nil {
-		logger.Error("Failed to load EVR profile for admin rename", zap.Error(err), zap.String("user_id", targetUserID))
+		LogError(logger, "Failed to load EVR profile for admin rename", zap.Error(err), zap.String("user_id", targetUserID))
 	} else if evrProfile != nil {
 		activeGroupID := evrProfile.GetActiveGroupID()
 		if activeGroupID == uuid.Nil {
-			logger.Warn("EVR profile has no active group for admin rename", zap.String("user_id", targetUserID))
+			LogWarn(logger, "EVR profile has no active group for admin rename", zap.String("user_id", targetUserID))
 		} else {
 			// Ensure GroupInGameName exists and update it.
 			ignData := evrProfile.GetGroupIGNData(activeGroupID.String())
@@ -2324,11 +2334,11 @@ func AdminPlayerRenameRPC(ctx context.Context, logger runtime.Logger, db *sql.DB
 			evrProfile.SetGroupIGNData(activeGroupID.String(), ignData)
 
 			if err := EVRProfileUpdate(ctx, nk, targetUserID, evrProfile); err != nil {
-				logger.Error("Failed to persist EVR profile rename", zap.Error(err), zap.String("user_id", targetUserID))
+				LogError(logger, "Failed to persist EVR profile rename", zap.Error(err), zap.String("user_id", targetUserID))
 			} else {
 				// Record the change in display name history for auditability.
 				if err := DisplayNameHistoryUpdate(ctx, nk, targetUserID, activeGroupID.String(), sanitizedName, account.User.Username, false); err != nil {
-					logger.Error("Failed to update display name history for admin rename", zap.Error(err), zap.String("user_id", targetUserID))
+					LogError(logger, "Failed to update display name history for admin rename", zap.Error(err), zap.String("user_id", targetUserID))
 				}
 			}
 		}
@@ -2337,7 +2347,7 @@ func AdminPlayerRenameRPC(ctx context.Context, logger runtime.Logger, db *sql.DB
 	// Get the caller's account for audit log
 	callerAccount, err := nk.AccountGetId(ctx, callerID)
 	if err != nil {
-		logger.Warn("Failed to get caller account for audit log", zap.Error(err))
+		LogWarn(logger, "Failed to get caller account for audit log", zap.Error(err))
 	}
 	callerDiscordID := callerID
 	if callerAccount != nil && callerAccount.CustomId != "" {
@@ -2358,10 +2368,10 @@ func AdminPlayerRenameRPC(ctx context.Context, logger runtime.Logger, db *sql.DB
 
 	// Log to Discord audit channel
 	if err := AuditLogSend(dg, ServiceSettings().ServiceAuditChannelID, auditMsg); err != nil {
-		logger.Warn("Failed to log audit message", zap.Error(err))
+		LogWarn(logger, "Failed to log audit message", zap.Error(err))
 	}
 
-	logger.Info("Admin player rename completed",
+	LogInfo(logger, "Admin player rename completed",
 		zap.String("caller_id", callerID),
 		zap.String("target_user_id", targetUserID),
 		zap.String("old_name", oldDisplayName),
