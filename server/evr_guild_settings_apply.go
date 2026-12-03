@@ -38,7 +38,8 @@ const (
 	maxSuspensionDMFooterBytes = 1024
 	// maxAccountAgeDays is the largest account-age gate: ten years.
 	maxAccountAgeDays = 3650
-	// maxFraudScore is the top of the scale the IP-info providers report on.
+	// maxFraudScore is the top of the scale the IP-info providers report on:
+	// ipapi gives 0 or 100, and IPQS documents fraud_score as 0 to 100.
 	maxFraudScore = 100
 	// minCreateRate and maxCreateRate bound create_command_rate_limit_per_minute
 	// when it is on. The reader turns it into 60/rate seconds with an int

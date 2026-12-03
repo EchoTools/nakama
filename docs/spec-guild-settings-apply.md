@@ -131,7 +131,9 @@ Not settable, and refused by name: `guild_id`, `owner_id`, `roles`,
 invite check will own it), and every key not in the table.
 
 The bounds were checked against the code that reads each value. `fraud_score_threshold`
-is compared with the score the IP-info providers report, on a 0 to 100 scale.
+is compared with the provider's score: ipapi reports 0 or 100
+(`evr_ip_info_provider_ipapi.go`), and IPQS reports its `fraud_score`, which IPQS
+documents as 0 to 100 (not checked in this repo).
 `create_command_rate_limit_per_minute` is turned into `int(60/rate)` seconds, so a
 vanishingly small rate would overflow the conversion; hence the 0.01 floor. The footer
 goes into a Discord embed footer, which allows 2048 characters. Dropping an
