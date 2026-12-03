@@ -272,8 +272,8 @@ func TestCloudflareRanges_LookupDoesNotWaitOnDownload(t *testing.T) {
 		t.Fatal("request path blocked while a download was in flight")
 	}
 	select {
-	case <-done:
-		t.Fatal("refresh finished while its download was still blocked; the test did not exercise an in-flight download")
+	case err := <-done:
+		t.Fatalf("refresh finished while its download was still blocked (err=%v); the test did not exercise an in-flight download", err)
 	default:
 	}
 }
