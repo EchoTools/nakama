@@ -22,6 +22,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strconv"
@@ -121,6 +122,139 @@ type (
 	ctxLoggedInAtKey        struct{} // The time the user logged in
 )
 
+// resolveSessionClientIP is the blocking mode: it returns the client address a
+// new session runs as.
+//
+// CF-Connecting-IP is request data any client can set. It is honoured only
+// when the TCP peer (request.RemoteAddr, which the client does not choose) is
+// inside a published Cloudflare range; otherwise clientIP is returned as is.
+// The peer is compared, not the X-Forwarded-For value that
+// extractClientAddressFromRequest may have put in clientIP, because that value
+// is itself client-supplied. A header from a Cloudflare peer must still parse
+// as an IP address. With no range list available nothing is trusted.
+func resolveSessionClientIP(logger *zap.Logger, request *http.Request, clientIP string, ranges *CloudflareRanges) string {
+	v := judgeCFConnectingIP(request, ranges)
+	if v.trusted {
+		return v.addr
+	}
+	if v.raw == "" || v.reason == "blank_header" {
+		return clientIP
+	}
+	logger.Debug("Ignoring CF-Connecting-IP header",
+		zap.String("reason", v.reason), zap.String("cf_connecting_ip", v.raw),
+		zap.String("remote_addr", request.RemoteAddr), zap.String("client_ip", clientIP))
+	return clientIP
+}
+
+// cfHeaderVerdict is the trust decision for one request's CF-Connecting-IP header.
+type cfHeaderVerdict struct {
+	raw     string // the header as sent; "" when absent
+	addr    string // when trusted, the address the header names
+	trusted bool
+	// reason says why a present header is not trusted: blank_header,
+	// peer_unparseable, no_range_list, peer_not_cloudflare or malformed_header.
+	reason string
+	peer   string // the TCP peer's address, or RemoteAddr as sent if it does not parse
+}
+
+// judgeCFConnectingIP applies the trust rule shared by both modes. The header is
+// trusted only when the TCP peer (request.RemoteAddr, which the client does not
+// choose) is inside a published Cloudflare range and the header parses as an IP
+// address. The peer is what is compared, not the X-Forwarded-For value that
+// extractClientAddressFromRequest may have put in clientIP.
+func judgeCFConnectingIP(request *http.Request, ranges *CloudflareRanges) cfHeaderVerdict {
+	raw := request.Header.Get("CF-Connecting-IP")
+	v := cfHeaderVerdict{raw: raw, peer: request.RemoteAddr}
+	peer, peerErr := peerAddrFromRemoteAddr(request.RemoteAddr)
+	if peerErr == nil {
+		v.peer = peer.String()
+	}
+	if raw == "" {
+		return v
+	}
+	header := strings.TrimSpace(raw)
+	if header == "" {
+		v.reason = "blank_header"
+		return v
+	}
+	if peerErr != nil {
+		v.reason = "peer_unparseable"
+		return v
+	}
+	if !ranges.Contains(peer) {
+		v.reason = "peer_not_cloudflare"
+		if !ranges.loaded() {
+			v.reason = "no_range_list"
+		}
+		return v
+	}
+	addr, err := netip.ParseAddr(header)
+	if err != nil {
+		v.reason = "malformed_header"
+		return v
+	}
+	v.trusted = true
+	v.addr = addr.Unmap().WithZone("").String()
+	return v
+}
+
+// resolveSessionClientIPLogOnly is the log/warn mode. The address is the one
+// origin/main resolves: any non-empty CF-Connecting-IP header replaces it, from
+// any peer, so this mode changes no session's address. Wherever blocking would
+// ignore the header, it logs a WARN, bounded by limit.
+func resolveSessionClientIPLogOnly(logger *zap.Logger, request *http.Request, clientIP string, ranges *CloudflareRanges, limit *cfHeaderWarnLimiter) string {
+	v := judgeCFConnectingIP(request, ranges)
+	if v.raw == "" {
+		return clientIP
+	}
+	if !v.trusted {
+		warnCFConnectingIPIgnored(logger, limit, v, clientIP)
+	}
+	return v.raw
+}
+
+// warnCFConnectingIPIgnored logs the WARN for one ignored header, if the limiter
+// admits it for this peer in this interval.
+func warnCFConnectingIPIgnored(logger *zap.Logger, limit *cfHeaderWarnLimiter, v cfHeaderVerdict, clientIP string) {
+	ok, suppressed := limit.allow(v.peer, time.Now())
+	if !ok {
+		return
+	}
+	fields := []zap.Field{
+		zap.String("peer", v.peer),
+		zap.String("cf_connecting_ip", truncateRuneSafe(v.raw, 64)),
+		zap.String("reason", v.reason),
+		zap.String("client_ip_if_blocking", clientIP),
+	}
+	if suppressed > 0 {
+		fields = append(fields, zap.Int("suppressed_previous_interval", suppressed))
+	}
+	logger.Warn("CF-Connecting-IP would be ignored in blocking mode; log/warn mode still uses it", fields...)
+}
+
+// resolveSessionClientIPFromSettings returns the client address a new session runs
+// as, under the mode the service settings select. The setting is read per session,
+// so a change applies to the next connection with no restart.
+func resolveSessionClientIPFromSettings(logger *zap.Logger, request *http.Request, clientIP string, ranges *CloudflareRanges, limit *cfHeaderWarnLimiter) string {
+	if ServiceSettings().CFConnectingIPBlocking {
+		return resolveSessionClientIP(logger, request, clientIP, ranges)
+	}
+	return resolveSessionClientIPLogOnly(logger, request, clientIP, ranges, limit)
+}
+
+// peerAddrFromRemoteAddr parses an http.Request.RemoteAddr ("host:port" or a bare host).
+func peerAddrFromRemoteAddr(remoteAddr string) (netip.Addr, error) {
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		remoteAddr = host
+	}
+	addr, err := netip.ParseAddr(remoteAddr)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	return addr.Unmap().WithZone(""), nil
+}
+
 func NewSessionWS(logger *zap.Logger, config Config, format SessionFormat, sessionID, userID uuid.UUID, username string, vars map[string]string, expiry int64, clientIP, clientPort, lang string, protojsonMarshaler *protojson.MarshalOptions, protojsonUnmarshaler *protojson.UnmarshalOptions, conn *websocket.Conn, sessionRegistry SessionRegistry, statusRegistry StatusRegistry, matchmaker Matchmaker, tracker Tracker, metrics Metrics, pipeline *Pipeline, evrPipeline *EvrPipeline, runtime *Runtime, request http.Request, storageIndex StorageIndex) Session {
 	logger = logger.With(zap.String("sid", sessionID.String()))
 
@@ -131,12 +265,14 @@ func NewSessionWS(logger *zap.Logger, config Config, format SessionFormat, sessi
 		logger = logger.With(zap.String("username", username))
 	}
 
-	logger.Info("New WebSocket session connected", zap.String("request_uri", request.URL.Path), zap.String("query", request.URL.RawQuery), zap.Uint8("format", uint8(format)), zap.String("client_ip", clientIP), zap.String("client_port", clientPort))
-
-	// Support Cloudflare
-	if ip := request.Header.Get("CF-Connecting-IP"); ip != "" {
-		clientIP = ip
+	var cloudflareRanges *CloudflareRanges
+	if evrPipeline != nil {
+		cloudflareRanges = evrPipeline.cloudflareRanges
 	}
+	clientIP = resolveSessionClientIPFromSettings(logger, &request, clientIP, cloudflareRanges, cloudflareHeaderWarns)
+
+	// Logged after resolution so the line carries the address the session runs as.
+	logger.Info("New WebSocket session connected", zap.String("request_uri", request.URL.Path), zap.String("query", request.URL.RawQuery), zap.Uint8("format", uint8(format)), zap.String("client_ip", clientIP), zap.String("client_port", clientPort))
 
 	ctx, ctxCancelFn := context.WithCancel(context.Background())
 
