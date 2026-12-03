@@ -154,15 +154,40 @@ func GuildGroupUpdateRPC(ctx context.Context, logger runtime.Logger, db *sql.DB,
 		return "", runtime.NewError(err.Error(), 3)
 	}
 
-	if update := buildGroupUpdateInput(gg, &req); update != nil {
-		if err := nk.GroupUpdate(ctx, req.GroupID, SystemUserID, update.Name, "", update.LangTag, update.Description, update.AvatarURL, update.Open, nil, int(gg.Group.MaxCount)); err != nil {
-			return "", runtime.NewError("failed to update group", 13)
+	// The metadata is written first: it is the one write that can still be
+	// refused after the checks above, because it is validated again against the
+	// value stored now, under the guild's lock. A refusal then changes nothing.
+	if req.Metadata != nil {
+		// The request replaces the stored metadata whole, as it always has, but
+		// under the guild's lock and against the value stored now: the server-owned
+		// keys and the inheritance filters a client did not send are taken from it,
+		// not from the copy read before the checks above.
+		sent := *req.Metadata
+		filtersSent := inheritanceFiltersProvided(payload)
+		var invalid error
+		if _, err := guildMetadataUpdate(ctx, nk, req.GroupID, func(md *GroupMetadata) error {
+			next := sent
+			next.GuildID = md.GuildID
+			next.OwnerID = md.OwnerID
+			if !filtersSent {
+				next.SuspensionInheritanceFilters = retainedInheritanceFilters(md.SuspensionInheritanceFilters, next.SuspensionInheritanceGroupIDs)
+			}
+			if invalid = next.ValidateSuspensionInheritanceFilters(); invalid != nil {
+				return invalid
+			}
+			*md = next
+			return nil
+		}); err != nil {
+			if invalid != nil {
+				return "", runtime.NewError(invalid.Error(), 3)
+			}
+			return "", runtime.NewError("failed to save metadata", 13)
 		}
 	}
 
-	if req.Metadata != nil {
-		if err := saveGroupMetadata(ctx, nk, req.GroupID, req.Metadata); err != nil {
-			return "", runtime.NewError("failed to save metadata", 13)
+	if update := buildGroupUpdateInput(gg, &req); update != nil {
+		if err := nk.GroupUpdate(ctx, req.GroupID, SystemUserID, update.Name, "", update.LangTag, update.Description, update.AvatarURL, update.Open, nil, int(gg.Group.MaxCount)); err != nil {
+			return "", runtime.NewError("failed to update group", 13)
 		}
 	}
 
@@ -171,8 +196,9 @@ func GuildGroupUpdateRPC(ctx context.Context, logger runtime.Logger, db *sql.DB,
 			logger.WithField("error", err).Error("Failed to save guild rules text")
 			return "", runtime.NewError("failed to save rules", 13)
 		}
-		if appBot := globalAppBot.Load(); appBot != nil && appBot.guildGroupRegistry != nil {
-			appBot.guildGroupRegistry.Add(gg)
+		// gg's metadata was read before the write above; keep the registry's.
+		if registry := guildMetadataRegistry(); registry != nil {
+			registry.AddKeepingMetadata(gg)
 		}
 		logger.WithFields(map[string]interface{}{
 			"op":         "guild/group/update",
@@ -208,13 +234,10 @@ func GuildGroupRolesUpdateRPC(ctx context.Context, logger runtime.Logger, db *sq
 		return "", runtime.NewError("permission denied: only a guild admin can update roles", 7)
 	}
 
-	gg.GroupMetadata.RoleMap = req.Roles
-
-	_nk, ok := nk.(*RuntimeGoNakamaModule)
-	if !ok {
-		return "", runtime.NewError("internal error", 13)
-	}
-	if err := GroupMetadataSave(ctx, _nk.db, req.GroupID, &gg.GroupMetadata); err != nil {
+	if _, err := guildMetadataUpdate(ctx, nk, req.GroupID, func(md *GroupMetadata) error {
+		md.RoleMap = req.Roles
+		return nil
+	}); err != nil {
 		return "", runtime.NewError("failed to save role map", 13)
 	}
 
@@ -285,12 +308,10 @@ func GuildGroupTransferOwnershipRPC(ctx context.Context, logger runtime.Logger, 
 	}
 
 	// Update the owner in metadata.
-	gg.GroupMetadata.OwnerID = req.NewOwnerID
-	_nk, ok := nk.(*RuntimeGoNakamaModule)
-	if !ok {
-		return "", runtime.NewError("internal error", 13)
-	}
-	if err := GroupMetadataSave(ctx, _nk.db, req.GroupID, &gg.GroupMetadata); err != nil {
+	if _, err := guildMetadataUpdate(ctx, nk, req.GroupID, func(md *GroupMetadata) error {
+		md.OwnerID = req.NewOwnerID
+		return nil
+	}); err != nil {
 		return "", runtime.NewError("failed to update owner in metadata", 13)
 	}
 

@@ -1463,45 +1463,31 @@ func (d *DiscordAppBot) handleRoleSelect(ctx context.Context, logger runtime.Log
 		selectedRoleID = selectedValue
 	}
 
-	// Get the current metadata
-	metadata, err := GroupMetadataLoad(ctx, d.db, groupID)
-	if err != nil {
-		return fmt.Errorf("failed to get guild group metadata: %w", err)
-	}
-
-	// Update the specific role
-	roles := metadata.RoleMap
 	switch roleType {
-	case "member":
-		roles.Member = selectedRoleID
-	case "moderator":
-		roles.Enforcer = selectedRoleID
-	case "serverhost":
-		roles.ServerHost = selectedRoleID
-	case "suspension":
-		roles.Suspended = selectedRoleID
-	case "allocator":
-		roles.Allocator = selectedRoleID
+	case "member", "moderator", "serverhost", "suspension", "allocator":
 	default:
 		return simpleInteractionResponse(s, i, "Invalid role type.")
 	}
 
-	// Save the updated metadata
-	groupData, err := metadata.MarshalToMap()
-	if err != nil {
-		return fmt.Errorf("error marshalling group data: %w", err)
+	// Change the one role against the stored metadata, under the guild's lock.
+	// The registry is updated by the write.
+	if _, err := guildMetadataUpdate(ctx, nk, groupID, func(md *GroupMetadata) error {
+		switch roleType {
+		case "member":
+			md.RoleMap.Member = selectedRoleID
+		case "moderator":
+			md.RoleMap.Enforcer = selectedRoleID
+		case "serverhost":
+			md.RoleMap.ServerHost = selectedRoleID
+		case "suspension":
+			md.RoleMap.Suspended = selectedRoleID
+		case "allocator":
+			md.RoleMap.Allocator = selectedRoleID
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("error updating guild group metadata: %w", err)
 	}
-
-	if err := nk.GroupUpdate(ctx, groupID, SystemUserID, "", "", "", "", "", false, groupData, 1000000); err != nil {
-		return fmt.Errorf("error updating group: %w", err)
-	}
-
-	// Update the registry
-	gg, err := GuildGroupLoad(ctx, nk, groupID)
-	if err != nil {
-		return fmt.Errorf("failed to load guild group: %w", err)
-	}
-	d.guildGroupRegistry.Add(gg)
 
 	// Update the interface to show the change
 	return d.handleConfigureRoles(ctx, logger, s, i, userID, groupID)

@@ -296,24 +296,20 @@ func GuildGroupLoad(ctx context.Context, nk runtime.NakamaModule, groupID string
 	return NewGuildGroup(groups[0], state)
 }
 
+// GuildGroupStore stores the guild group's state, and only its state, and puts the
+// group in the registry with the metadata the registry already holds.
+//
+// It does not write metadata. The group it is handed is usually a registry copy,
+// which can be a minute old, and writing its metadata back would revert any
+// setting saved since. Change metadata with guildMetadataUpdate, which loads the
+// stored value fresh under the guild's lock.
 func GuildGroupStore(ctx context.Context, nk runtime.NakamaModule, guildGroupRegistry *GuildGroupRegistry, group *GuildGroup) error {
-	_nk, ok := nk.(*RuntimeGoNakamaModule)
-	if !ok {
-		return fmt.Errorf("failed to cast nakama module")
-	}
-
-	// Store the State
 	err := StorableWrite(ctx, nk, ServiceSettings().DiscordBotUserID, group.State)
 	if err != nil {
 		return fmt.Errorf("failed to write guild group state: %w", err)
 	}
-
-	// Store the metadata
-	if err := GroupMetadataSave(ctx, _nk.db, group.Group.Id, &group.GroupMetadata); err != nil {
-		return fmt.Errorf("failed to save guild group metadata: %w", err)
-	}
 	if guildGroupRegistry != nil {
-		guildGroupRegistry.Add(group)
+		guildGroupRegistry.AddKeepingMetadata(group)
 	}
 	return nil
 }

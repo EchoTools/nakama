@@ -432,8 +432,11 @@ func newGroupWriteFixture(t *testing.T, stored string) (*groupWriteNakama, strin
 	db := sql.OpenDB(table)
 	t.Cleanup(func() { db.Close() })
 
-	prev := saveGroupMetadata
-	t.Cleanup(func() { saveGroupMetadata = prev })
+	prev, prevLoad := saveGroupMetadata, loadGroupMetadata
+	t.Cleanup(func() { saveGroupMetadata, loadGroupMetadata = prev, prevLoad })
+	loadGroupMetadata = func(ctx context.Context, _ runtime.NakamaModule, groupID string) (*GroupMetadata, error) {
+		return GroupMetadataLoad(ctx, db, groupID)
+	}
 	saveGroupMetadata = func(ctx context.Context, _ runtime.NakamaModule, groupID string, md *GroupMetadata) error {
 		return GroupMetadataSave(ctx, db, groupID, md)
 	}

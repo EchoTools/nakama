@@ -63,8 +63,11 @@ func NewGuildGroupRegistry(ctx context.Context, logger runtime.Logger, nk runtim
 			if firstRun {
 				firstRun = false
 				for _, gg := range registry.GuildGroups() {
-					// Store the guild groups back to ensure all the fields are set.
-					if err := nk.GroupUpdate(ctx, gg.IDStr(), "", "", "", "", "", "", gg.Group.Open.Value, gg.MarshalMap(), int(gg.Group.MaxCount)); err != nil {
+					// Store the guild groups back to ensure all the fields are set: a
+					// no-op change, so the save writes every field of the stored
+					// metadata once. It goes through the guild's lock like every other
+					// metadata write.
+					if _, err := guildMetadataUpdate(ctx, nk, gg.IDStr(), func(*GroupMetadata) error { return nil }); err != nil {
 						logger.WithField("error", err).Warn("Error updating guild group")
 						continue
 					}
@@ -179,6 +182,29 @@ func (r *GuildGroupRegistry) Add(gg *GuildGroup) {
 	// Rebuild the guild groups map
 	newMap := maps.Clone(*r.guildGroups.Load())
 	newMap[gg.IDStr()] = gg
+	r.guildGroups.Store(&newMap)
+}
+
+// AddKeepingMetadata puts gg in the registry, but keeps the metadata the registry
+// already holds for that guild instead of gg's. A caller that changed only the
+// state or the group (the role cache, the rules text, guild sync) holds a group
+// read earlier, possibly before a settings save; adding it whole would put that
+// older metadata back. Metadata is changed through guildMetadataUpdate, which
+// publishes it. A guild the registry doesn't hold is added as given.
+func (r *GuildGroupRegistry) AddKeepingMetadata(gg *GuildGroup) {
+	if gg == nil || gg.ID().IsNil() {
+		return
+	}
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	newMap := maps.Clone(*r.guildGroups.Load())
+	next := gg
+	if cur := newMap[gg.IDStr()]; cur != nil {
+		c := *gg
+		c.GroupMetadata = cur.GroupMetadata
+		next = &c
+	}
+	newMap[gg.IDStr()] = next
 	r.guildGroups.Store(&newMap)
 }
 
