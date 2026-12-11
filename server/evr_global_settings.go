@@ -142,6 +142,10 @@ type ServiceSettingsData struct {
 	// TCP peer is a published Cloudflare address. Read per session, so a change needs no restart.
 	CFConnectingIPBlocking bool `json:"cf_connecting_ip_blocking"`
 
+	// LevelManifestURL is the zstd-compressed nevr CDN manifest whose levels a session may use beyond the
+	// shipped ones. Empty means DefaultLevelManifestURL (the alpha channel).
+	LevelManifestURL string `json:"level_manifest_url"`
+
 	// BlockedQuestVersions refuses the login of a standalone Quest client whose nevr_identity.version (leading
 	// "v" ignored) is listed, unless the account is a Global Operator or Global Developer. Empty changes nothing.
 	// PCVR clients are never refused by it.

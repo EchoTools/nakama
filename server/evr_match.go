@@ -2057,7 +2057,7 @@ func (m *EvrMatch) MatchSignal(ctx context.Context, logger runtime.Logger, db *s
 		if ok, err := CheckSystemGroupMembership(ctx, db, settings.SpawnedBy, GroupGlobalDevelopers); err != nil {
 			return state, SignalResponse{Message: fmt.Sprintf("failed to check group membership: %v", err)}.String()
 		} else if !ok {
-			level, err := resolveSessionLevel(settings.Mode, settings.Level, state.GameServer)
+			level, err := resolveSessionLevel(ctx, logger, customLevelManifest, settings.Mode, settings.Level, state.GameServer)
 			if err != nil {
 				return state, SignalResponse{Message: err.Error()}.String()
 			}
@@ -2819,9 +2819,9 @@ func allocatePostMatchSocialLobby(ctx context.Context, logger runtime.Logger, nk
 // returns the level to use. The mode must be a known mode. An unset level becomes
 // a random shipped level for the mode. A shipped level (one in any evr.LevelsByMode
 // list) passes only for its own modes. A custom level (in no shipped list) passes
-// when gs lists it in its installed levels; installed levels carry no mode, so the
-// escape never applies to a shipped level.
-func resolveSessionLevel(mode, level evr.Symbol, gs *GameServerPresence) (evr.Symbol, error) {
+// only when it is in the CDN level manifest and gs runs nevr-runtime 7.0 or newer
+// (checkCustomLevel); the escape never applies to a shipped level.
+func resolveSessionLevel(ctx context.Context, logger runtime.Logger, manifest levelManifestSource, mode, level evr.Symbol, gs *GameServerPresence) (evr.Symbol, error) {
 	levels, ok := evr.LevelsByMode[mode]
 	if !ok {
 		return level, fmt.Errorf("bad request: invalid mode: %v", mode)
@@ -2834,10 +2834,32 @@ func resolveSessionLevel(mode, level evr.Symbol, gs *GameServerPresence) (evr.Sy
 	if slices.Contains(levels, level) {
 		return level, nil
 	}
-	if !isShippedLevel(level) && gs.HasInstalledLevel(level) {
+	if !isShippedLevel(level) {
+		if err := checkCustomLevel(ctx, logger, manifest, level, gs); err != nil {
+			return level, err
+		}
 		return level, nil
 	}
 	return level, fmt.Errorf("bad request: invalid level `%v` for mode `%v`", level, mode)
+}
+
+// checkCustomLevel applies the two rules for a level outside the shipped lists. The error names the rule that
+// failed: the level is not in the manifest (or no manifest was ever fetched), or the server's nevr-runtime
+// version is too old or unknown.
+func checkCustomLevel(ctx context.Context, logger runtime.Logger, manifest levelManifestSource, level evr.Symbol, gs *GameServerPresence) error {
+	// The version rule is checked first: it is local, so a server that fails it costs no manifest fetch.
+	if !gs.HostsCustomLevels() {
+		return fmt.Errorf("bad request: custom level `%v` refused: game server version %q is too old or unknown (needs nevr-runtime %d.%d or newer)",
+			level, gs.RuntimeVersion(), customLevelMinRuntimeMajor, customLevelMinRuntimeMinor)
+	}
+	in, loaded := manifest.HasLevel(ctx, logger, level)
+	if !loaded {
+		return fmt.Errorf("bad request: custom level `%v` refused: level manifest never fetched, so the level cannot be checked", level)
+	}
+	if !in {
+		return fmt.Errorf("bad request: custom level `%v` refused: not in manifest", level)
+	}
+	return nil
 }
 
 // isShippedLevel reports whether level is in any mode's shipped level list.
