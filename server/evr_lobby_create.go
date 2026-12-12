@@ -6,11 +6,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gofrs/uuid/v5"
 	"go.uber.org/zap"
 )
 
 func (p *EvrPipeline) lobbyCreate(ctx context.Context, logger *zap.Logger, session Session, params *LobbySessionParameters) (MatchID, error) {
 	nk := p.nk
+
+	// A level the creator, or (for a party leader) a member, cannot load becomes the mode's default.
+	var memberSessionIDs []uuid.UUID
+	if ws, ok := session.(*sessionWS); ok {
+		if group, isLeader := p.currentLobbyParty(ws, params); isLeader {
+			memberSessionIDs = partyMemberSessionIDs(group, ws.ID())
+		}
+	}
+	selfParams, _ := LoadParams(ctx)
+	unsetLevelIfUnloadable(logger, nk.sessionRegistry, selfParams, memberSessionIDs, params, "create")
 
 	// Do authorization checks related to the guild.
 	if err := p.lobbyAuthorize(ctx, logger, session, params); err != nil {
@@ -23,6 +34,7 @@ func (p *EvrPipeline) lobbyCreate(ctx context.Context, logger *zap.Logger, sessi
 		Level:            params.Level,
 		StartTime:        time.Now().UTC(),
 		SpawnedBy:        session.UserID().String(),
+		Owner:            session.UserID().String(),
 		GroupID:          params.GroupID,
 		RequiredFeatures: params.RequiredFeatures,
 		TeamAlignments:   map[string]int{session.UserID().String(): params.Role},

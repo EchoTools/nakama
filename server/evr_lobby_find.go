@@ -88,6 +88,9 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 		}
 	}
 
+	// Levels the player or the party cannot load (lobbyFindLevelRules).
+	p.lobbyFindLevelRules(ctx, logger, session, lobbyParams, lobbyGroup, isLeader)
+
 	// Authorize the session
 	if err := p.lobbyAuthorize(ctx, logger, session, lobbyParams); err != nil {
 		return err
