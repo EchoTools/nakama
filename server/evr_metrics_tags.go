@@ -162,6 +162,20 @@ func boundHeadsetMetricTag(raw string) string {
 	return metricTagOther
 }
 
+// boundLevelMetricTag is the level tag for a client-requested level (SEC-4: the
+// find request's level is any 64-bit symbol the client sends). A level in some
+// mode's list keeps its name, no level is "unspecified", anything else is
+// metricTagOther.
+func boundLevelMetricTag(level evr.Symbol) string {
+	if !isConcreteLevel(level) {
+		return "unspecified"
+	}
+	if isShippedLevel(level) {
+		return level.String()
+	}
+	return metricTagOther
+}
+
 // SEC-4 int tags: MemoryTotal / NumLogicalCores / NumPhysicalCores are raw
 // attacker-controlled int64s from the login payload. Emitting them verbatim as
 // metric tags is the same unbounded-cardinality hole the string allow-lists
