@@ -831,16 +831,19 @@ func (b *LobbyBuilder) groupIDFromEntrants(entrants []*MatchmakerEntry) (uuid.UU
 func (b *LobbyBuilder) selectNextMap(mode evr.Symbol) evr.Symbol {
 	queue := b.mapQueue[mode]
 
-	if _, ok := evr.LevelsByMode[mode]; !ok {
+	// Only stock levels rotate: a matchmade lobby must be loadable by every client, and a CDN level in a
+	// mode's list (mpl_lobby_xmas for social) is not.
+	levels := evr.StockLevelsByMode(mode)
+	if len(levels) == 0 {
 		return evr.LevelUnspecified
-	} else if len(evr.LevelsByMode[mode]) == 1 {
-		return evr.LevelsByMode[mode][0]
+	} else if len(levels) == 1 {
+		return levels[0]
 	}
 
 	if len(queue) <= 1 {
 		// Fill the queue with the available levels and shuffle.
 		// math/rand is fine: level-queue ordering is non-security game logic.
-		queue = append(queue, evr.LevelsByMode[mode]...)
+		queue = append(queue, levels...)
 
 		rand.Shuffle(len(queue), func(i, j int) {
 			// leave the first (next) level in place
@@ -926,6 +929,17 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 	if len(groupIDs) == 0 {
 		return nil, fmt.Errorf("no group IDs provided")
 	}
+
+	// Resolve the level before a server is chosen, so the choice below knows it (CanHostLevel) and the
+	// prepare never has to refuse it.
+	if err := resolveMatchSettingsLevel(ctx, logger, nk, settings); err != nil {
+		if strings.HasPrefix(err.Error(), "bad request:") {
+			logger.WithFields(map[string]any{"mode": settings.Mode.String(), "level": settings.Level.String(), "spawned_by": settings.SpawnedBy, "error": err.Error()}).Warn("Refused allocation: invalid level")
+			return nil, NewInvalidLevelError()
+		}
+		return nil, err
+	}
+
 	// Load the server ratings storage object
 	globalSettings := ServiceSettings().Matchmaking
 
@@ -991,6 +1005,7 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 	}
 
 	indexes := make([]labelIndex, 0, len(availableServers))
+	skippedForLevel := 0
 	for _, label := range availableServers {
 		extIP := label.GameServer.Endpoint.ExternalIP.String()
 		hostID := label.GameServer.Endpoint.GetHostID()
@@ -999,8 +1014,10 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 			continue
 		}
 
-		// A server that reports its installed levels must have the match's level.
+		// The server must be able to host the match's level: a CDN level needs nevr-runtime 7.0.0+, and a
+		// server that reports its installed levels must have it.
 		if !label.GameServer.CanHostLevel(settings.Level) {
+			skippedForLevel++
 			continue
 		}
 
@@ -1053,6 +1070,10 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 			IsRegionMatch:     regionMatch,
 			IsHighLatency:     isHighLatency,
 		})
+	}
+
+	if skippedForLevel > 0 {
+		logger.WithFields(map[string]any{"mode": settings.Mode.String(), "level": settings.Level.String(), "skipped": skippedForLevel, "eligible": len(indexes)}).Info("Skipped game servers that cannot host the level")
 	}
 
 	sortLabelIndexes(indexes)
@@ -1109,32 +1130,21 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 
 	// Find the first available game server
 	var label *MatchLabel
-	attempts, invalidLevelFailures := 0, 0
 	for _, index := range indexes {
 		if index.Label.LobbyType != UnassignedLobby {
 			continue
 		}
 
-		attempts++
-		label, err = LobbyPrepareSession(ctx, nk, index.Label.ID, settings)
+		label, err = lobbyPrepareSession(ctx, nk, index.Label.ID, settings)
 		if err != nil {
 			logger.WithFields(map[string]any{
 				"mid": index.Label.ID.UUID.String(),
 				"err": err,
 			}).Warn("Failed to prepare session")
-			if strings.Contains(err.Error(), "bad request: invalid level") {
-				invalidLevelFailures++
-			}
 			continue
 		}
 
 		return label, nil
-	}
-
-	// Only when every prepare attempt refused the level is the level the problem;
-	// any other failure among them means a server could exist for it.
-	if attempts > 0 && invalidLevelFailures == attempts {
-		return nil, NewInvalidLevelError()
 	}
 
 	return nil, ErrMatchmakingNoAvailableServers

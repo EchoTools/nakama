@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,10 +36,6 @@ const (
 
 	// levelRootType is the manifest entry type of a level root. The name of such an entry is a level symbol.
 	levelRootType uint64 = 0xe8e38d7781a338a6
-
-	// Custom levels need a nevr-runtime game server of at least this version.
-	customLevelMinRuntimeMajor = 7
-	customLevelMinRuntimeMinor = 0
 )
 
 // levelManifestSource answers whether a level is in the CDN manifest.
@@ -84,6 +79,17 @@ func (m *LevelManifest) HasLevel(ctx context.Context, logger runtime.Logger, lev
 	}
 	_, in = m.set[level]
 	return in, true
+}
+
+// Levels is the level set as last fetched, without fetching: empty when none was ever fetched.
+func (m *LevelManifest) Levels() []evr.Symbol {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]evr.Symbol, 0, len(m.set))
+	for level := range m.set {
+		out = append(out, level)
+	}
+	return out
 }
 
 func (m *LevelManifest) refreshIfDue(ctx context.Context, logger runtime.Logger) {
@@ -218,20 +224,4 @@ func parseManifestHex(s string) (uint64, bool) {
 	}
 	v, err := strconv.ParseUint(rest, 16, 64)
 	return v, err == nil
-}
-
-// nevrRuntimeVersionPrefix reads MAJOR.MINOR from the start of a version: "7.0.0", "v7.0.0-12-gabc-dirty", or the
-// registration form "v7.0.0 (abc Release signed-release)". The number must end at '.', '-', '+', ' ' or the end.
-var nevrRuntimeVersionPrefix = regexp.MustCompile(`^v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:[.+ -]|$)`)
-
-// nevrRuntimeVersionAtLeast reports whether a nevr-runtime version string is major.minor or newer. A version
-// that is empty or does not start with MAJOR.MINOR is not.
-func nevrRuntimeVersionAtLeast(version string, major, minor int) bool {
-	m := nevrRuntimeVersionPrefix.FindStringSubmatch(version)
-	if m == nil {
-		return false
-	}
-	maj, _ := strconv.Atoi(m[1])
-	mnr, _ := strconv.Atoi(m[2])
-	return maj > major || (maj == major && mnr >= minor)
 }

@@ -94,25 +94,18 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 	ctx := context.Background()
 	custom := evr.ToSymbol("mpl_combat_custom_host_level")
 	notListed := evr.ToSymbol("mpl_combat_not_in_manifest")
-	frame := manifestFrame(t, []evr.Symbol{custom, evr.ToSymbol("mpl_other_level")}, uint64(notListed))
-	// Every server below lists both levels as installed: the old rule would accept either.
-	installed := []evr.Symbol{custom, notListed}
-	server := func(version string) *GameServerPresence {
-		return &GameServerPresence{NativeSupport: true, NativeVersion: version, InstalledLevels: installed}
-	}
-	resolve := func(m levelManifestSource, mode, level evr.Symbol, gs *GameServerPresence) (evr.Symbol, error) {
-		return resolveSessionLevel(ctx, levelTestLogger(), m, mode, level, gs)
+	frame := manifestFrame(t, []evr.Symbol{custom, evr.ToSymbol("mpl_other_level"), evr.LevelSocialXMAS}, uint64(notListed))
+	resolve := func(m levelManifestSource, mode, level evr.Symbol) (evr.Symbol, error) {
+		return resolveSessionLevel(ctx, levelTestLogger(), m, mode, level)
 	}
 
 	t.Run("TestShippedLevelPassesAsBefore", func(t *testing.T) {
 		m, _, fetches := manifestWith(t, frame)
-		for name, gs := range map[string]*GameServerPresence{"6.x": server("6.19.0"), "no version": server(""), "nil server": nil} {
-			got, err := resolve(m, evr.ModeCombatPrivate, evr.LevelGauss, gs)
-			if err != nil || got != evr.LevelGauss {
-				t.Errorf("%s: got (%v, %v), want (%v, nil)", name, got, err, evr.LevelGauss)
-			}
+		got, err := resolve(m, evr.ModeCombatPrivate, evr.LevelGauss)
+		if err != nil || got != evr.LevelGauss {
+			t.Errorf("got (%v, %v), want (%v, nil)", got, err, evr.LevelGauss)
 		}
-		if _, err := resolve(m, evr.ModeArenaPrivate, evr.LevelFission, server("7.0.0")); err == nil {
+		if _, err := resolve(m, evr.ModeArenaPrivate, evr.LevelFission); err == nil {
 			t.Error("shipped combat level accepted for arena")
 		}
 		if *fetches != 0 {
@@ -122,14 +115,14 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 
 	t.Run("TestUnknownModeStillRefused", func(t *testing.T) {
 		m, _, _ := manifestWith(t, frame)
-		if _, err := resolve(m, evr.ToSymbol("not_a_mode"), custom, server("7.0.0")); err == nil {
+		if _, err := resolve(m, evr.ToSymbol("not_a_mode"), custom); err == nil {
 			t.Fatal("unknown mode accepted")
 		}
 	})
 
 	t.Run("TestUnsetLevelStillBecomesShippedLevel", func(t *testing.T) {
 		m, _, fetches := manifestWith(t, frame)
-		got, err := resolve(m, evr.ModeSocialPrivate, evr.LevelUnspecified, server(""))
+		got, err := resolve(m, evr.ModeSocialPrivate, evr.LevelUnspecified)
 		if err != nil || got != evr.LevelSocial {
 			t.Fatalf("got (%v, %v), want (%v, nil)", got, err, evr.LevelSocial)
 		}
@@ -138,64 +131,80 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 		}
 	})
 
-	t.Run("TestCustomLevelInManifestOnSevenPassesServer", func(t *testing.T) {
-		for _, version := range []string{"7.0.0", "v7.0.0", "7.1.3", "v7.0.0-12-g09a0ed6-dirty (09a0ed6 Release signed-release)", "8.0.0", "10.2.0"} {
-			m, _, _ := manifestWith(t, frame)
-			// The server lists no installed levels: the manifest and the version alone decide.
-			got, err := resolve(m, evr.ModeCombatPrivate, custom, &GameServerPresence{NativeSupport: true, NativeVersion: version})
-			if err != nil || got != custom {
-				t.Errorf("version %q: got (%v, %v), want (%v, nil)", version, got, err, custom)
-			}
+	t.Run("TestCustomLevelInManifestPasses", func(t *testing.T) {
+		m, _, _ := manifestWith(t, frame)
+		got, err := resolve(m, evr.ModeCombatPrivate, custom)
+		if err != nil || got != custom {
+			t.Errorf("got (%v, %v), want (%v, nil)", got, err, custom)
 		}
 	})
 
 	t.Run("TestCustomLevelNotInManifestRefused", func(t *testing.T) {
 		m, _, _ := manifestWith(t, frame)
-		_, err := resolve(m, evr.ModeCombatPrivate, notListed, server("7.0.0"))
+		_, err := resolve(m, evr.ModeCombatPrivate, notListed)
 		if err == nil {
-			t.Fatal("level absent from the manifest accepted on a 7.0 server that lists it as installed")
+			t.Fatal("level absent from the manifest accepted")
 		}
 		if !strings.Contains(err.Error(), "not in manifest") {
 			t.Errorf("error %q does not name the manifest rule", err)
 		}
 	})
 
-	t.Run("TestCustomLevelOnOldOrUnversionedServerRefused", func(t *testing.T) {
-		for _, version := range []string{"6.19.0", "v6.99.9", "", "unknown", "7", "7.x.0", "v0.7.0", "garbage 7.0.0"} {
-			m, _, _ := manifestWith(t, frame)
-			_, err := resolve(m, evr.ModeCombatPrivate, custom, server(version))
-			if err == nil {
-				t.Errorf("version %q: custom level in the manifest accepted", version)
-				continue
-			}
-			if !strings.Contains(err.Error(), "server version") {
-				t.Errorf("version %q: error %q does not name the server-version rule", version, err)
-			}
-		}
-		m, _, _ := manifestWith(t, frame)
-		if _, err := resolve(m, evr.ModeCombatPrivate, custom, nil); err == nil {
-			t.Error("custom level accepted with no server")
-		}
-		// A registration that is not a nevr-runtime server carries no nevr-runtime version, whatever the string says.
-		m, _, _ = manifestWith(t, frame)
-		if _, err := resolve(m, evr.ModeCombatPrivate, custom, &GameServerPresence{NativeVersion: "34.4.631547.1"}); err == nil {
-			t.Error("custom level accepted on a non-native server reporting a high version")
-		}
-		// An old server is refused without fetching the manifest.
-		m, _, fetches := manifestWith(t, frame)
-		if _, err := resolve(m, evr.ModeCombatPrivate, custom, server("6.19.0")); err == nil || *fetches != 0 {
-			t.Errorf("old server: err=%v fetches=%d, want a refusal with no fetch", err, *fetches)
-		}
-	})
-
 	t.Run("TestCustomLevelRefusedWhenManifestNeverFetched", func(t *testing.T) {
 		m := NewLevelManifest(func() string { return "https://manifest.invalid/m.zst" })
 		m.fetch = func(context.Context, string) ([]byte, error) { return nil, errors.New("dial: no route") }
-		_, err := resolve(m, evr.ModeCombatPrivate, custom, server("7.0.0"))
+		_, err := resolve(m, evr.ModeCombatPrivate, custom)
 		if err == nil || !strings.Contains(err.Error(), "never fetched") {
 			t.Fatalf("got %v, want a refusal saying the manifest was never fetched", err)
 		}
 	})
+
+	// mpl_lobby_xmas is in the social modes' lists, and being there does not exempt it from the manifest:
+	// it is a CDN level all the same.
+	t.Run("TestXmasIsASocialCDNLevel", func(t *testing.T) {
+		m, _, fetches := manifestWith(t, frame)
+		for _, mode := range []evr.Symbol{evr.ModeSocialPublic, evr.ModeSocialPrivate, evr.ModeSocialNPE} {
+			got, err := resolve(m, mode, evr.LevelSocialXMAS)
+			if err != nil || got != evr.LevelSocialXMAS {
+				t.Errorf("%v: got (%v, %v), want (%v, nil)", mode, got, err, evr.LevelSocialXMAS)
+			}
+		}
+		if *fetches == 0 {
+			t.Error("mpl_lobby_xmas passed without the manifest being consulted")
+		}
+		if _, err := resolve(m, evr.ModeArenaPrivate, evr.LevelSocialXMAS); err == nil {
+			t.Error("mpl_lobby_xmas accepted for arena")
+		}
+		absent, _, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
+		if _, err := resolve(absent, evr.ModeSocialPrivate, evr.LevelSocialXMAS); err == nil {
+			t.Error("mpl_lobby_xmas accepted while the manifest does not list it")
+		}
+	})
+}
+
+// A social request with no level always gets mpl_lobby_b2, never mpl_lobby_xmas, and an unset level of any
+// mode becomes a stock level.
+func TestResolveSessionLevel_UnsetNeverBecomesACDNLevel(t *testing.T) {
+	ctx := context.Background()
+	m, _, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{evr.LevelSocialXMAS}))
+	for _, mode := range []evr.Symbol{evr.ModeSocialPublic, evr.ModeSocialPrivate, evr.ModeSocialNPE} {
+		for _, unset := range []evr.Symbol{evr.LevelUnspecified, evr.LevelUnloaded} {
+			for range 200 {
+				got, err := resolveSessionLevel(ctx, levelTestLogger(), m, mode, unset)
+				if err != nil || got != evr.LevelSocial {
+					t.Fatalf("%v with level %v: got (%v, %v), want (mpl_lobby_b2, nil)", mode, unset, got, err)
+				}
+			}
+		}
+	}
+	for mode := range evr.LevelsByMode {
+		for range 50 {
+			got, err := resolveSessionLevel(ctx, levelTestLogger(), m, mode, evr.LevelUnspecified)
+			if err != nil || !evr.IsStockLevel(got) {
+				t.Fatalf("%v unset: got (%v, %v), want a stock level", mode, got, err)
+			}
+		}
+	}
 }
 
 // A fetch that fails because the caller's context ended says nothing about the CDN, so it must not spend the
@@ -330,9 +339,15 @@ func TestNevrRuntimeVersionAtLeast(t *testing.T) {
 		"7.0.0": true, "v7.0.0": true, "7.0": true, "7.4.1-rc.1": true, "7.0.0+abc": true, "9.1.0": true,
 		"v7.0.0-12-g09a0ed6-dirty (09a0ed6 Release signed-release)": true,
 		"6.99.9": false, "": false, "7": false, "v7": false, "7.x.1": false, "07.0.0": false, "x7.0.0": false, "7.0abc": false,
+		// The order's cases: a prerelease of 7.0.0 counts as 7.0.0.
+		"6.19.0": false, "6.20.0": false, "7.0.0-dev.19334+c330de77b": true, "7.1.0": true,
 	} {
-		if got := nevrRuntimeVersionAtLeast(version, 7, 0); got != want {
-			t.Errorf("nevrRuntimeVersionAtLeast(%q, 7, 0) = %v, want %v", version, got, want)
+		if got := nevrRuntimeVersionAtLeast(version, [3]int{7, 0, 0}); got != want {
+			t.Errorf("nevrRuntimeVersionAtLeast(%q, 7.0.0) = %v, want %v", version, got, want)
 		}
+	}
+	// PATCH counts when the floor has one.
+	if nevrRuntimeVersionAtLeast("7.0.1-rc.1", [3]int{7, 0, 2}) || !nevrRuntimeVersionAtLeast("7.0.2-rc.1", [3]int{7, 0, 2}) {
+		t.Error("PATCH is not compared, or a prerelease sorts below its release")
 	}
 }

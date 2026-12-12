@@ -2054,15 +2054,9 @@ func (m *EvrMatch) MatchSignal(ctx context.Context, logger runtime.Logger, db *s
 			}
 		}
 
-		if ok, err := CheckSystemGroupMembership(ctx, db, settings.SpawnedBy, GroupGlobalDevelopers); err != nil {
-			return state, SignalResponse{Message: fmt.Sprintf("failed to check group membership: %v", err)}.String()
-		} else if !ok {
-			level, err := resolveSessionLevel(ctx, logger, customLevelManifest, settings.Mode, settings.Level, state.GameServer)
-			if err != nil {
-				return state, SignalResponse{Message: err.Error()}.String()
-			}
-			settings.Level = level
-		}
+		// The level was resolved, and the server chosen able to host it, before this signal was sent
+		// (resolveMatchSettingsLevel, LobbyGameServerAllocate, LobbyPrepareSession): a match does not refuse
+		// a session over its level.
 
 		state.Mode = settings.Mode
 		state.Level = settings.Level
@@ -2076,7 +2070,7 @@ func (m *EvrMatch) MatchSignal(ctx context.Context, logger runtime.Logger, db *s
 		// If the start time is not set, set it to 10 minutes from now.
 		if settings.StartTime.IsZero() {
 			state.StartTime = time.Now().UTC().Add(10 * time.Minute)
-		} else if settings.StartTime.Before(time.Now()) {
+		} else if settings.StartTime.Before(time.Now().UTC()) {
 			state.StartTime = time.Now().UTC()
 		} else {
 			state.StartTime = settings.StartTime.UTC()
@@ -2815,43 +2809,45 @@ func allocatePostMatchSocialLobby(ctx context.Context, logger runtime.Logger, nk
 	return nil
 }
 
-// resolveSessionLevel validates the level for a session about to start on gs and
-// returns the level to use. The mode must be a known mode. An unset level becomes
-// a random shipped level for the mode. A shipped level (one in any evr.LevelsByMode
-// list) passes only for its own modes. A custom level (in no shipped list) passes
-// only when it is in the CDN level manifest and gs runs nevr-runtime 7.0 or newer
-// (checkCustomLevel); the escape never applies to a shipped level.
-func resolveSessionLevel(ctx context.Context, logger runtime.Logger, manifest levelManifestSource, mode, level evr.Symbol, gs *GameServerPresence) (evr.Symbol, error) {
+// resolveSessionLevel validates the level for a session in mode and returns the
+// level to use. It runs before a server is chosen (resolveMatchSettingsLevel), so
+// it knows no server; whether a server can host the level is CanHostLevel's call
+// at allocation. The mode must be a known mode. An unset level becomes the mode's
+// default: for a social mode its first level (mpl_lobby_b2), otherwise a random
+// stock level of the mode, never a CDN level. A stock level passes only for its
+// own modes. A CDN level (outside evr.StockLevels) passes only when it is in the
+// CDN level manifest, and, if it is in some mode's list, only for that mode
+// (mpl_lobby_xmas is a social level).
+func resolveSessionLevel(ctx context.Context, logger runtime.Logger, manifest levelManifestSource, mode, level evr.Symbol) (evr.Symbol, error) {
 	levels, ok := evr.LevelsByMode[mode]
 	if !ok {
 		return level, fmt.Errorf("bad request: invalid mode: %v", mode)
 	}
-	// Set the level to a random level if it is not set.
-	// math/rand is fine: game-level selection, not security-sensitive.
-	if level == evr.LevelUnspecified || level == 0 {
-		return levels[rand.Intn(len(levels))], nil
+	if !isConcreteLevel(level) {
+		if isSocialMode(mode) {
+			return levels[0], nil
+		}
+		// math/rand is fine: game-level selection, not security-sensitive.
+		stock := evr.StockLevelsByMode(mode)
+		if len(stock) == 0 {
+			return levels[0], nil
+		}
+		return stock[rand.Intn(len(stock))], nil
 	}
-	if slices.Contains(levels, level) {
-		return level, nil
+	if isShippedLevel(level) && !slices.Contains(levels, level) {
+		return level, fmt.Errorf("bad request: invalid level `%v` for mode `%v`", level, mode)
 	}
-	if !isShippedLevel(level) {
-		if err := checkCustomLevel(ctx, logger, manifest, level, gs); err != nil {
+	if isCDNLevel(level) {
+		if err := checkCustomLevel(ctx, logger, manifest, level); err != nil {
 			return level, err
 		}
-		return level, nil
 	}
-	return level, fmt.Errorf("bad request: invalid level `%v` for mode `%v`", level, mode)
+	return level, nil
 }
 
-// checkCustomLevel applies the two rules for a level outside the shipped lists. The error names the rule that
-// failed: the level is not in the manifest (or no manifest was ever fetched), or the server's nevr-runtime
-// version is too old or unknown.
-func checkCustomLevel(ctx context.Context, logger runtime.Logger, manifest levelManifestSource, level evr.Symbol, gs *GameServerPresence) error {
-	// The version rule is checked first: it is local, so a server that fails it costs no manifest fetch.
-	if !gs.HostsCustomLevels() {
-		return fmt.Errorf("bad request: custom level `%v` refused: game server version %q is too old or unknown (needs nevr-runtime %d.%d or newer)",
-			level, gs.RuntimeVersion(), customLevelMinRuntimeMajor, customLevelMinRuntimeMinor)
-	}
+// checkCustomLevel refuses a CDN level the manifest does not list. The error names the rule that failed: the
+// level is not in the manifest, or no manifest was ever fetched.
+func checkCustomLevel(ctx context.Context, logger runtime.Logger, manifest levelManifestSource, level evr.Symbol) error {
 	in, loaded := manifest.HasLevel(ctx, logger, level)
 	if !loaded {
 		return fmt.Errorf("bad request: custom level `%v` refused: level manifest never fetched, so the level cannot be checked", level)
@@ -2870,4 +2866,14 @@ func isShippedLevel(level evr.Symbol) bool {
 		}
 	}
 	return false
+}
+
+// isSocialMode reports whether the mode is a social mode.
+func isSocialMode(mode evr.Symbol) bool {
+	switch mode {
+	case evr.ModeSocialPublic, evr.ModeSocialPrivate, evr.ModeSocialNPE:
+		return true
+	default:
+		return false
+	}
 }

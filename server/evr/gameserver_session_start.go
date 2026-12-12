@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"slices"
 
 	"github.com/gofrs/uuid/v5"
 )
@@ -43,6 +44,7 @@ var (
 
 	LevelUnloaded     Symbol = Symbol(0)                          // Unloaded Lobby
 	LevelSocial       Symbol = ToSymbol("mpl_lobby_b2")           // Social Lobby
+	LevelSocialXMAS   Symbol = ToSymbol("mpl_lobby_xmas")         // Social Lobby Xmas (a CDN level, not in StockLevels)
 	LevelUnspecified  Symbol = Symbol(0xffffffffffffffff)         // Unspecified Level
 	LevelArena        Symbol = ToSymbol("mpl_arena_a")            // Echo Arena
 	ModeArenaTutorial Symbol = ToSymbol("mpl_tutorial_arena")     // Echo Arena Tutorial
@@ -88,13 +90,19 @@ var (
 		ModeArenaTournment:       {LevelArena},
 		ModeArenaPublicAI:        {LevelArena},
 		ModeArenaTutorial:        {LevelArena},
-		ModeSocialPublic:         {LevelSocial},
-		ModeSocialPrivate:        {LevelSocial},
-		ModeSocialNPE:            {LevelSocial},
+		ModeSocialPublic:         {LevelSocial, LevelSocialXMAS},
+		ModeSocialPrivate:        {LevelSocial, LevelSocialXMAS},
+		ModeSocialNPE:            {LevelSocial, LevelSocialXMAS},
 		ModeCombatPublic:         {LevelCombustion, LevelDyson, LevelFission, LevelGauss},
 		ModeCombatPrivate:        {LevelCombustion, LevelDyson, LevelFission, LevelGauss},
 		ModeEchoCombatTournament: {LevelCombustion, LevelDyson, LevelFission, LevelGauss},
 	}
+
+	// StockLevels are the levels the stock game client ships with. Every other level, mpl_lobby_xmas among
+	// them, is a CDN level: only nevr-runtime 7.0.0 or newer can load or host it. A level in LevelsByMode is
+	// not stock by being there; the first level of each mode's list is stock and is the one an unset social
+	// level becomes.
+	StockLevels = []Symbol{LevelSocial, LevelArena, LevelCombustion, LevelDyson, LevelFission, LevelGauss}
 
 	// Valid roles for the game mode
 	RolesByMode = map[Symbol][]int{
@@ -117,12 +125,29 @@ var (
 	}
 )
 
-// RandomLevelByMode returns a random level for the given game mode.
+// IsStockLevel reports whether level ships with the stock game client (StockLevels).
+func IsStockLevel(level Symbol) bool {
+	return slices.Contains(StockLevels, level)
+}
+
+// StockLevelsByMode is the mode's levels that ship with the stock game client, in LevelsByMode order: the
+// levels an unset level may become, so no one is put on a CDN level they did not ask for.
+func StockLevelsByMode(mode Symbol) []Symbol {
+	var stock []Symbol
+	for _, level := range LevelsByMode[mode] {
+		if IsStockLevel(level) {
+			stock = append(stock, level)
+		}
+	}
+	return stock
+}
+
+// RandomLevelByMode returns a random stock level for the given game mode.
 // math/rand is fine here: this is non-security game-logic randomness
 // (level selection for matches). Predictability has no security impact.
 func RandomLevelByMode(mode Symbol) Symbol {
-	levels, ok := LevelsByMode[mode]
-	if !ok {
+	levels := StockLevelsByMode(mode)
+	if len(levels) == 0 {
 		return LevelUnspecified
 	}
 	return levels[rand.Intn(len(levels))]

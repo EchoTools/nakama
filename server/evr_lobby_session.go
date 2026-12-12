@@ -181,7 +181,29 @@ func handleMatchmakingError(logger *zap.Logger, _ *sessionWS, lobbyParams *Lobby
 	return err
 }
 
-func LobbyPrepareSession(ctx context.Context, nk runtime.NakamaModule, matchID MatchID, settings *MatchSettings) (*MatchLabel, error) {
+// LobbyPrepareSession prepares a session on the named match's game server. The level is resolved first
+// (resolveMatchSettingsLevel) and the server must be able to host it (CanHostLevel); both are checked here,
+// before the match is signalled, so a refusal leaves the match untouched.
+func LobbyPrepareSession(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, matchID MatchID, settings *MatchSettings) (*MatchLabel, error) {
+	if err := resolveMatchSettingsLevel(ctx, logger, nk, settings); err != nil {
+		return nil, fmt.Errorf("failed to prepare session: %w", err)
+	}
+	label, err := MatchLabelByID(ctx, nk, matchID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare session: %w", err)
+	} else if label == nil {
+		return nil, fmt.Errorf("failed to prepare session: match not found")
+	}
+	if !label.GameServer.CanHostLevel(settings.Level) {
+		logger.WithFields(map[string]any{"mid": matchID.String(), "mode": settings.Mode.String(), "level": settings.Level.String(), "server_version": label.GameServer.RuntimeVersion()}).Warn("Refused session prepare: the game server cannot host the level")
+		return nil, fmt.Errorf("failed to prepare session: bad request: game server version %q cannot host level `%v` (a CDN level needs nevr-runtime 7.0.0 or newer)", label.GameServer.RuntimeVersion(), settings.Level)
+	}
+	return lobbyPrepareSession(ctx, nk, matchID, settings)
+}
+
+// lobbyPrepareSession signals the match to prepare the session. The caller has resolved the level and chosen a
+// server that can host it (LobbyGameServerAllocate, LobbyPrepareSession).
+func lobbyPrepareSession(ctx context.Context, nk runtime.NakamaModule, matchID MatchID, settings *MatchSettings) (*MatchLabel, error) {
 
 	response, err := SignalMatch(ctx, nk, matchID, SignalPrepareSession, settings)
 	if err != nil {

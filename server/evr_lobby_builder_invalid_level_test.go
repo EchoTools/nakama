@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/gofrs/uuid/v5"
@@ -57,54 +55,62 @@ func (n *prepareFailNK) MatchSignal(_ context.Context, id string, _ string) (str
 	return string(b), nil
 }
 
-func TestLobbyGameServerAllocate_InvalidLevelOnlyWhenEveryPrepareRefusesIt(t *testing.T) {
-	const (
-		invalidLevel = "bad request: invalid level `mpl_arena_a` for mode `echo_combat_private`"
-		busy         = "session already prepared"
-	)
+// The level is resolved before any server is chosen (resolveMatchSettingsLevel), so an invalid level is
+// refused without a single prepare, and a prepare failure is never a level failure. This replaces the
+// earlier rule, "invalid level only when every prepare refuses it", which held while the match handler
+// resolved the level.
+func TestLobbyGameServerAllocate_InvalidLevelRefusedBeforeAnyPrepare(t *testing.T) {
+	const busy = "session already prepared"
 	logger := NewRuntimeGoLogger(NewJSONLogger(os.Stdout, zapcore.ErrorLevel, JSONFormat))
-	settings := &MatchSettings{Mode: evr.ModeCombatPrivate, Level: evr.LevelArena}
 
-	cases := []struct {
-		name        string
-		failures    []string
-		wantInvalid bool
-		wantNoSrv   bool
-	}{
-		{"all refuse the level", []string{invalidLevel, invalidLevel}, true, false},
-		{"invalid level then other failure", []string{invalidLevel, busy}, false, true},
-		{"other failure then invalid level", []string{busy, invalidLevel}, false, true},
-		{"all fail otherwise", []string{busy, busy}, false, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			nk := &prepareFailNK{failures: map[string]string{}, labels: map[string]string{}}
-			for i, f := range tc.failures {
-				nk.add(net.IPv4(198, 51, 100, byte(i+1)).String(), f)
-			}
-			label, err := LobbyGameServerAllocate(context.Background(), logger, nk, []string{uuid.Must(uuid.NewV4()).String()}, nil, settings, nil, false, false, "", nil)
-			if label != nil {
-				t.Fatalf("label = %v, want nil", label)
-			}
-			if len(nk.signaled) != len(tc.failures) {
-				t.Fatalf("signaled %d matches, want %d", len(nk.signaled), len(tc.failures))
-			}
-			if got := strings.Contains(fmt.Sprint(err), "bad request: invalid level"); got != tc.wantInvalid {
-				t.Errorf("invalid level (%v) = %v, want %v", err, got, tc.wantInvalid)
-			}
-			if got := errors.Is(err, ErrMatchmakingNoAvailableServers); got != tc.wantNoSrv {
-				t.Errorf("errors.Is(%v, ErrMatchmakingNoAvailableServers) = %v, want %v", err, got, tc.wantNoSrv)
-			}
-		})
-	}
+	t.Run("invalid level: no server is signalled", func(t *testing.T) {
+		nk := &prepareFailNK{failures: map[string]string{}, labels: map[string]string{}}
+		nk.add("198.51.100.1", "")
+		nk.add("198.51.100.2", "")
+		settings := &MatchSettings{Mode: evr.ModeCombatPrivate, Level: evr.LevelArena}
+		label, err := LobbyGameServerAllocate(context.Background(), logger, nk, []string{uuid.Must(uuid.NewV4()).String()}, nil, settings, nil, false, false, "", nil)
+		if label != nil || !IsInvalidLevelError(err) {
+			t.Fatalf("got (%v, %v), want an invalid-level error", label, err)
+		}
+		if len(nk.signaled) != 0 {
+			t.Errorf("signalled %d servers for an invalid level, want 0", len(nk.signaled))
+		}
+	})
+
+	t.Run("every prepare fails otherwise: no available servers", func(t *testing.T) {
+		nk := &prepareFailNK{failures: map[string]string{}, labels: map[string]string{}}
+		nk.add("198.51.100.1", busy)
+		nk.add("198.51.100.2", busy)
+		settings := &MatchSettings{Mode: evr.ModeCombatPrivate, Level: evr.LevelGauss}
+		label, err := LobbyGameServerAllocate(context.Background(), logger, nk, []string{uuid.Must(uuid.NewV4()).String()}, nil, settings, nil, false, false, "", nil)
+		if label != nil || !errors.Is(err, ErrMatchmakingNoAvailableServers) {
+			t.Fatalf("got (%v, %v), want ErrMatchmakingNoAvailableServers", label, err)
+		}
+		if len(nk.signaled) != 2 {
+			t.Errorf("signalled %d servers, want 2", len(nk.signaled))
+		}
+	})
 
 	t.Run("a later success still wins", func(t *testing.T) {
 		nk := &prepareFailNK{failures: map[string]string{}, labels: map[string]string{}}
-		nk.add("198.51.100.1", invalidLevel)
+		nk.add("198.51.100.1", busy)
 		nk.add("198.51.100.2", "")
+		settings := &MatchSettings{Mode: evr.ModeCombatPrivate, Level: evr.LevelGauss}
 		label, err := LobbyGameServerAllocate(context.Background(), logger, nk, []string{uuid.Must(uuid.NewV4()).String()}, nil, settings, nil, false, false, "", nil)
 		if err != nil || label == nil {
 			t.Fatalf("got (%v, %v), want a label", label, err)
+		}
+	})
+
+	t.Run("an unset level is resolved before the prepare", func(t *testing.T) {
+		nk := &prepareFailNK{failures: map[string]string{}, labels: map[string]string{}}
+		nk.add("198.51.100.1", "")
+		settings := &MatchSettings{Mode: evr.ModeSocialPrivate, Level: evr.LevelUnspecified}
+		if _, err := LobbyGameServerAllocate(context.Background(), logger, nk, []string{uuid.Must(uuid.NewV4()).String()}, nil, settings, nil, false, false, "", nil); err != nil {
+			t.Fatal(err)
+		}
+		if settings.Level != evr.LevelSocial {
+			t.Errorf("settings.Level = %v, want mpl_lobby_b2", settings.Level)
 		}
 	})
 }

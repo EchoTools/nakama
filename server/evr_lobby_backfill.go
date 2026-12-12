@@ -667,6 +667,10 @@ func backfillMatchesQuery(groupID uuid.UUID, mode evr.Symbol) string {
 		fmt.Sprintf("+label.group_id:%s", Query.QuoteStringValue(groupID.String())),
 	}
 
+	// Matchmaker candidates are placed without knowing each client's nevr-runtime version, so a match on a
+	// CDN level (one only 7.0.0+ clients load) is never a backfill target here.
+	qparts = append(qparts, cdnLevelExclusions()...)
+
 	// Exclude matches in round_closing (the round is about to end). The match
 	// stays Open during RoundClosing (Open=false is set at PostMatch), so this
 	// query filter is the primary mechanism that stops backfill after the lock.
