@@ -794,7 +794,9 @@ func (p *LobbySessionParameters) MatchmakingParameters(ticketParams *Matchmaking
 		"is_ambassador":          strconv.FormatBool(p.IsAmbassador),
 		"has_suspension_history": strconv.FormatBool(p.HasSuspensionHistoryFlag),
 	}
-	// Public arena and public combat are both 4v4.
+	// The matchmaker forms public arena and public combat as 4v4. Public combat lobbies are 5v5
+	// (DefaultPublicCombatTeamSize = 5): the ticket stays 4v4 on purpose, so the matchmaker forms 8 and
+	// backfill fills a combat match to 10 (evr_combat_team_size_test.go).
 	const minTeamSize, maxTeamSize = 4.0, 4.0
 
 	numericProperties := map[string]float64{

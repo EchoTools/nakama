@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -932,10 +933,18 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 
 	// Resolve the level before a server is chosen, so the choice below knows it (CanHostLevel) and the
 	// prepare never has to refuse it.
+	// Only a refusal of the level itself is an invalid level. Any other refusal (an unknown mode, a manifest
+	// never fetched) answers as it did when the match handler refused it on every server: no available servers.
 	if err := resolveMatchSettingsLevel(ctx, logger, nk, settings); err != nil {
-		if strings.HasPrefix(err.Error(), "bad request:") {
-			logger.WithFields(map[string]any{"mode": settings.Mode.String(), "level": settings.Level.String(), "spawned_by": settings.SpawnedBy, "error": err.Error()}).Warn("Refused allocation: invalid level")
+		fields := map[string]any{"mode": settings.Mode.String(), "level": settings.Level.String(), "spawned_by": settings.SpawnedBy, "error": err.Error()}
+		var levelErr invalidSessionLevelError
+		switch {
+		case errors.As(err, &levelErr):
+			logger.WithFields(fields).Warn("Refused allocation: invalid level")
 			return nil, NewInvalidLevelError()
+		case strings.HasPrefix(err.Error(), "bad request:"):
+			logger.WithFields(fields).Warn("Refused allocation: the match settings cannot be resolved")
+			return nil, ErrMatchmakingNoAvailableServers
 		}
 		return nil, err
 	}

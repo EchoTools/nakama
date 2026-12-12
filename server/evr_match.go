@@ -2835,7 +2835,7 @@ func resolveSessionLevel(ctx context.Context, logger runtime.Logger, manifest le
 		return stock[rand.Intn(len(stock))], nil
 	}
 	if isShippedLevel(level) && !slices.Contains(levels, level) {
-		return level, fmt.Errorf("bad request: invalid level `%v` for mode `%v`", level, mode)
+		return level, invalidSessionLevelError(fmt.Sprintf("bad request: invalid level `%v` for mode `%v`", level, mode))
 	}
 	if isCDNLevel(level) {
 		if err := checkCustomLevel(ctx, logger, manifest, level); err != nil {
@@ -2845,6 +2845,13 @@ func resolveSessionLevel(ctx context.Context, logger runtime.Logger, manifest le
 	return level, nil
 }
 
+// invalidSessionLevelError is a resolution refusal of the level itself: a level of another mode, or a CDN level
+// the manifest does not list. Only this kind becomes NewInvalidLevelError at allocation; an unknown mode, or a
+// manifest that was never fetched (the CDN, not the level, is at fault), is not an invalid level.
+type invalidSessionLevelError string
+
+func (e invalidSessionLevelError) Error() string { return string(e) }
+
 // checkCustomLevel refuses a CDN level the manifest does not list. The error names the rule that failed: the
 // level is not in the manifest, or no manifest was ever fetched.
 func checkCustomLevel(ctx context.Context, logger runtime.Logger, manifest levelManifestSource, level evr.Symbol) error {
@@ -2853,7 +2860,7 @@ func checkCustomLevel(ctx context.Context, logger runtime.Logger, manifest level
 		return fmt.Errorf("bad request: custom level `%v` refused: level manifest never fetched, so the level cannot be checked", level)
 	}
 	if !in {
-		return fmt.Errorf("bad request: custom level `%v` refused: not in manifest", level)
+		return invalidSessionLevelError(fmt.Sprintf("bad request: custom level `%v` refused: not in manifest", level))
 	}
 	return nil
 }

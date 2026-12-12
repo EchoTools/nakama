@@ -114,3 +114,46 @@ func TestLobbyGameServerAllocate_InvalidLevelRefusedBeforeAnyPrepare(t *testing.
 		}
 	})
 }
+
+// Only a refusal of the level itself is an invalid level. An unknown mode answers as it did before the
+// resolution moved here (every prepare refused it, so: no available servers), and so does a manifest that was
+// never fetched, which is the CDN's fault, not the level's. A CDN level the manifest does not list is invalid.
+func TestLobbyGameServerAllocate_InvalidLevelOnlyForLevelRefusals(t *testing.T) {
+	logger := NewRuntimeGoLogger(NewJSONLogger(os.Stdout, zapcore.ErrorLevel, JSONFormat))
+	custom := evr.ToSymbol("mpl_combat_custom_host_level")
+	allocate := func(t *testing.T, manifest levelManifestSource, settings *MatchSettings) (*prepareFailNK, error) {
+		t.Helper()
+		useManifest(t, manifest)
+		nk := &prepareFailNK{failures: map[string]string{}, labels: map[string]string{}}
+		nk.add("198.51.100.1", "")
+		label, err := LobbyGameServerAllocate(context.Background(), logger, nk, []string{uuid.Must(uuid.NewV4()).String()}, nil, settings, nil, false, false, "", nil)
+		if label != nil {
+			t.Fatalf("label = %v, want nil", label)
+		}
+		if len(nk.signaled) != 0 {
+			t.Errorf("signalled %d servers for settings that cannot be resolved, want 0", len(nk.signaled))
+		}
+		return nk, err
+	}
+	neverFetched := NewLevelManifest(func() string { return "https://manifest.invalid/m.zst" })
+	neverFetched.fetch = func(context.Context, string) ([]byte, error) { return nil, errors.New("dial: no route") }
+
+	t.Run("unknown mode: no available servers, not an invalid level", func(t *testing.T) {
+		_, err := allocate(t, listedManifest{}, &MatchSettings{Mode: evr.ToSymbol("not_a_mode"), Level: evr.LevelArena})
+		if !errors.Is(err, ErrMatchmakingNoAvailableServers) || IsInvalidLevelError(err) {
+			t.Errorf("got %v, want ErrMatchmakingNoAvailableServers", err)
+		}
+	})
+	t.Run("manifest never fetched: no available servers, not an invalid level", func(t *testing.T) {
+		_, err := allocate(t, neverFetched, &MatchSettings{Mode: evr.ModeCombatPrivate, Level: custom})
+		if !errors.Is(err, ErrMatchmakingNoAvailableServers) || IsInvalidLevelError(err) {
+			t.Errorf("got %v, want ErrMatchmakingNoAvailableServers", err)
+		}
+	})
+	t.Run("CDN level not in the manifest: invalid level", func(t *testing.T) {
+		_, err := allocate(t, listedManifest{}, &MatchSettings{Mode: evr.ModeCombatPrivate, Level: custom})
+		if !IsInvalidLevelError(err) {
+			t.Errorf("got %v, want an invalid-level error", err)
+		}
+	})
+}
