@@ -388,28 +388,10 @@ func NewClientProfile(ctx context.Context, evrProfile *EVRProfile, serverProfile
 	if g := evrProfile.GetGhosted(); len(g) > 0 {
 		ghosted = append(ghosted, g...)
 	}
-	if evrProfile.NewUnlocks == nil {
-		evrProfile.NewUnlocks = []int64{}
-	}
-
-	// Copy the slice to avoid mutating the original backing array.
-	newUnlocks := make([]int64, len(evrProfile.NewUnlocks))
-	copy(newUnlocks, evrProfile.NewUnlocks)
-
-	// Remove newunlocks for cosmetics that the user does not have unlocked
-	for i := 0; i < len(newUnlocks); i++ {
-		sym := evr.ToSymbol(newUnlocks[i])
-		name := sym.String()
-		if !serverProfile.IsUnlocked(name) {
-			newUnlocks = slices.Delete(newUnlocks, i, i+1)
-			i--
-		}
-	}
-
-	// Remove kissy lips from new unlocks
-	if i := slices.Index(newUnlocks, -6079176325296842000); i != -1 {
-		newUnlocks = slices.Delete(newUnlocks, i, i+1)
-	}
+	// newunlocks always goes to the client empty (never null): no new unlocks are coming for a while, and a
+	// stored list made the client show a "99 new unlocks" badge. The stored evrProfile.NewUnlocks is not
+	// touched; it is simply not sent.
+	newUnlocks := []int64{}
 
 	customizationPOIs := evrProfile.CustomizationPOIs
 	if customizationPOIs == nil {
