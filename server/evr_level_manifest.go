@@ -66,7 +66,7 @@ type LevelManifest struct {
 // NewLevelManifest returns a manifest that reads url() on every fetch; an empty URL means
 // DefaultLevelManifestURL.
 func NewLevelManifest(url func() string) *LevelManifest {
-	return &LevelManifest{url: url, fetch: fetchLevelManifestFrame, now: time.Now}
+	return &LevelManifest{url: url, fetch: newLevelManifestFetcher(), now: time.Now}
 }
 
 // HasLevel implements levelManifestSource.
@@ -148,29 +148,55 @@ func (m *LevelManifest) logRefreshFailure(logger runtime.Logger, url, msg string
 	LogWarn(logger, "Level manifest refresh failed: "+msg, zap.String("url", url), zap.Int("levels_kept", kept), zap.Error(err))
 }
 
-func fetchLevelManifestFrame(ctx context.Context, url string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, levelManifestFetchTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
+// newLevelManifestFetcher returns a fetch that sends the last frame's ETag as If-None-Match. On a 304 it
+// returns the frame it already holds, so an unchanged manifest is not downloaded again.
+func newLevelManifestFetcher() func(ctx context.Context, url string) ([]byte, error) {
+	var (
+		mu      sync.Mutex
+		lastURL string
+		etag    string
+		frame   []byte
+	)
+	return func(ctx context.Context, url string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(ctx, levelManifestFetchTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		if url == lastURL && etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		mu.Unlock()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotModified {
+			mu.Lock()
+			defer mu.Unlock()
+			if url != lastURL || frame == nil {
+				return nil, fmt.Errorf("manifest fetch: 304 with no frame held for %s", url)
+			}
+			return frame, nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("manifest fetch: status %d", resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, levelManifestMaxFrameBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(body) > levelManifestMaxFrameBytes {
+			return nil, fmt.Errorf("manifest fetch: frame exceeds %d bytes", levelManifestMaxFrameBytes)
+		}
+		mu.Lock()
+		lastURL, etag, frame = url, resp.Header.Get("ETag"), body
+		mu.Unlock()
+		return body, nil
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("manifest fetch: status %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, levelManifestMaxFrameBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > levelManifestMaxFrameBytes {
-		return nil, fmt.Errorf("manifest fetch: frame exceeds %d bytes", levelManifestMaxFrameBytes)
-	}
-	return body, nil
 }
 
 // parseLevelManifest decodes a manifest frame and returns the name of every level-root entry in any label.

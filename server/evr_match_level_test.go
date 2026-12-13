@@ -15,6 +15,8 @@ import (
 	"github.com/heroiclabs/nakama/v3/server/evr"
 	"github.com/klauspost/compress/zstd"
 	"go.uber.org/zap"
+	"net/http"
+	"net/http/httptest"
 )
 
 // testLevelRootType is the manifest entry type of a level root, copied as a literal so a typo in levelRootType fails.
@@ -331,5 +333,39 @@ func TestLevelManifest_ParseLevelRootsOnly(t *testing.T) {
 	}
 	if in, _ := m.HasLevel(ctx, levelTestLogger(), evr.Symbol(other)); in {
 		t.Error("an entry of another type counted as a level")
+	}
+}
+
+// An unchanged manifest is not downloaded again: the second fetch sends the ETag and the CDN answers 304,
+// and the fetch returns the frame it already holds. Another URL does not get the first one's ETag.
+func TestLevelManifestFetch_SendsTheETagAndReusesTheFrameOn304(t *testing.T) {
+	var full, notModified int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			notModified++
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		full++
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write([]byte("frame"))
+	}))
+	defer srv.Close()
+
+	fetch := newLevelManifestFetcher()
+	for i := range 2 {
+		frame, err := fetch(context.Background(), srv.URL+"/a")
+		if err != nil || string(frame) != "frame" {
+			t.Fatalf("fetch %d: frame=%q err=%v", i+1, frame, err)
+		}
+	}
+	if full != 1 || notModified != 1 {
+		t.Fatalf("two fetches of one URL: %d full, %d not-modified; want 1 and 1", full, notModified)
+	}
+	if _, err := fetch(context.Background(), srv.URL+"/b"); err != nil {
+		t.Fatalf("other URL: %v", err)
+	}
+	if full != 2 {
+		t.Fatalf("another URL sent the first one's ETag: %d full fetches, want 2", full)
 	}
 }
