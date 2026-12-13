@@ -333,21 +333,3 @@ func TestLevelManifest_ParseLevelRootsOnly(t *testing.T) {
 		t.Error("an entry of another type counted as a level")
 	}
 }
-
-func TestNevrRuntimeVersionAtLeast(t *testing.T) {
-	for version, want := range map[string]bool{
-		"7.0.0": true, "v7.0.0": true, "7.0": true, "7.4.1-rc.1": true, "7.0.0+abc": true, "9.1.0": true,
-		"v7.0.0-12-g09a0ed6-dirty (09a0ed6 Release signed-release)": true,
-		"6.99.9": false, "": false, "7": false, "v7": false, "7.x.1": false, "07.0.0": false, "x7.0.0": false, "7.0abc": false,
-		// The order's cases: a prerelease of 7.0.0 counts as 7.0.0.
-		"6.19.0": false, "6.20.0": false, "7.0.0-dev.19334+c330de77b": true, "7.1.0": true,
-	} {
-		if got := nevrRuntimeVersionAtLeast(version, [3]int{7, 0, 0}); got != want {
-			t.Errorf("nevrRuntimeVersionAtLeast(%q, 7.0.0) = %v, want %v", version, got, want)
-		}
-	}
-	// PATCH counts when the floor has one.
-	if nevrRuntimeVersionAtLeast("7.0.1-rc.1", [3]int{7, 0, 2}) || !nevrRuntimeVersionAtLeast("7.0.2-rc.1", [3]int{7, 0, 2}) {
-		t.Error("PATCH is not compared, or a prerelease sorts below its release")
-	}
-}

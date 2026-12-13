@@ -1027,17 +1027,26 @@ func GameServerBySessionID(nk runtime.NakamaModule, sessionID uuid.UUID) (MatchI
 	return matchID, presence, nil
 }
 
-// checkNativeServerVersion admits a game server whose version has semver precedence at or above
-// MINIMUM_NATIVE_SERVER_VERSION (semver.org §9, §11: a pre-release sorts below its release). A leading "v" is
-// accepted; a version that is not valid semver is refused.
-func checkNativeServerVersion(version string) error {
-	v := version
+// parseNevrVersion reads a nevr-runtime version as x/mod semver: "7.0.0", "v7.0.0-dev.3+abc", or the
+// registration form "v7.0.0 (abc Release signed-release)", read up to the first space. It needs MAJOR.MINOR.PATCH:
+// x/mod/semver also accepts the shorthands vMAJOR and vMAJOR.MINOR, and semver.org does not.
+func parseNevrVersion(raw string) (string, bool) {
+	v, _, _ := strings.Cut(raw, " ")
 	if !strings.HasPrefix(v, "v") {
 		v = "v" + v
 	}
-	core, _, _ := strings.Cut(strings.SplitN(v, "+", 2)[0], "-")
-	// x/mod/semver also accepts the shorthands vMAJOR and vMAJOR.MINOR; semver.org does not.
+	core := strings.TrimSuffix(strings.TrimSuffix(v, semver.Build(v)), semver.Prerelease(v))
 	if !semver.IsValid(v) || strings.Count(core, ".") != 2 {
+		return "", false
+	}
+	return v, true
+}
+
+// checkNativeServerVersion admits a game server whose version has semver precedence at or above
+// MINIMUM_NATIVE_SERVER_VERSION (semver.org §9, §11: a pre-release sorts below its release).
+func checkNativeServerVersion(version string) error {
+	v, ok := parseNevrVersion(version)
+	if !ok {
 		return fmt.Errorf("game server version %q is not a valid semantic version", version)
 	}
 	if semver.Compare(v, "v"+MINIMUM_NATIVE_SERVER_VERSION) < 0 {

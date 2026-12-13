@@ -3,14 +3,14 @@ package server
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
-	"strconv"
+	"strings"
 
 	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/runtime"
 	"github.com/heroiclabs/nakama/v3/server/evr"
 	"go.uber.org/zap"
+	"golang.org/x/mod/semver"
 )
 
 // A CDN level is a level that is not one of evr.StockLevels: it is delivered by the nevr CDN (the level
@@ -18,43 +18,21 @@ import (
 // load it. Quest standalone and PCVR follow the same rule. A stock client (no nevr_identity) loads stock
 // levels only.
 
-// cdnLevelMinRuntime is the least nevr-runtime MAJOR.MINOR.PATCH that loads CDN levels. A prerelease or build
-// suffix is ignored, so 7.0.0-dev.19334+c330de77b counts as 7.0.0 (semver.Compare would sort it below 7.0.0,
-// which is why it is not used here).
-var cdnLevelMinRuntime = [3]int{7, 0, 0}
+// cdnLevelMinRuntime is the least nevr-runtime version that loads CDN levels.
+const cdnLevelMinRuntime = "v7.0.0"
 
 // cdnLevelRefusal is what a player is told when a lobby's level needs a newer client than theirs.
 const cdnLevelRefusal = "this lobby needs nevr-runtime 7 or newer"
 
-// nevrRuntimeVersionCore reads MAJOR.MINOR[.PATCH] from the start of a version: "7.0.0", "v7.0.0-dev.3+abc",
-// "v7.0.0-12-gabc-dirty", or the registration form "v7.0.0 (abc Release signed-release)". The core must end
-// at '.', '-', '+', ' ' or the end. A missing PATCH reads as 0.
-var nevrRuntimeVersionCore = regexp.MustCompile(`^v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:\.(0|[1-9][0-9]{0,8}))?(?:[+ -]|$)`)
-
-// nevrRuntimeVersionAtLeast reports whether a nevr-runtime version's MAJOR.MINOR.PATCH is min or newer,
-// ignoring any prerelease and build. A version that is empty or does not start with MAJOR.MINOR is not.
-func nevrRuntimeVersionAtLeast(version string, min [3]int) bool {
-	m := nevrRuntimeVersionCore.FindStringSubmatch(version)
-	if m == nil {
+// nevrRuntimeLoadsCDNLevels reports whether a nevr-runtime version can load CDN levels. A prerelease or build
+// counts as its release, so 7.0.0-dev.19334+c330de77b loads them.
+func nevrRuntimeLoadsCDNLevels(version string) bool {
+	v, ok := parseNevrVersion(version)
+	if !ok {
 		return false
 	}
-	var got [3]int
-	for i, part := range m[1:4] {
-		if part != "" {
-			got[i], _ = strconv.Atoi(part)
-		}
-	}
-	for i := range got {
-		if got[i] != min[i] {
-			return got[i] > min[i]
-		}
-	}
-	return true
-}
-
-// nevrRuntimeLoadsCDNLevels reports whether a nevr-runtime version can load CDN levels.
-func nevrRuntimeLoadsCDNLevels(version string) bool {
-	return nevrRuntimeVersionAtLeast(version, cdnLevelMinRuntime)
+	release := strings.TrimSuffix(strings.TrimSuffix(v, semver.Build(v)), semver.Prerelease(v))
+	return semver.Compare(release, cdnLevelMinRuntime) >= 0
 }
 
 // isConcreteLevel reports whether level names a level, rather than "none chosen" (unset, unspecified or

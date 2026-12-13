@@ -1,7 +1,6 @@
 package server
 
 import (
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -9,6 +8,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/heroiclabs/nakama/v3/server/evr"
+
+	"golang.org/x/mod/semver"
 )
 
 // nevrVersionTag is the login_success tag that carries the nevr-runtime version the client declared at
@@ -43,11 +44,6 @@ const nevrVersionTagCardinalityBound = maxNevrVersionLabels + 4
 // release although its version carries "-dev.", is a dev build here.
 const nevrDevVersionMarker = "-dev."
 
-// nevrVersionPattern accepts MAJOR.MINOR.PATCH with an optional leading "v" and an optional prerelease,
-// the semver shapes nevr-runtime declares. Build metadata ("+...") is accepted and dropped from the label,
-// because it does not identify a build line. Group 1 is the label.
-var nevrVersionPattern = regexp.MustCompile(`^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$`)
-
 // normalizeNevrVersion returns the version label for the identity a client declared at login. A nil
 // identity is the stock game. An identity whose version does not parse as semver is unknown. A development
 // build, whatever its number and commit, is dev. The result is still unbounded in principle (any
@@ -56,14 +52,16 @@ func normalizeNevrVersion(identity *evr.NevrIdentity) string {
 	if identity == nil {
 		return nevrVersionStock
 	}
-	match := nevrVersionPattern.FindStringSubmatch(identity.Version)
-	if match == nil || len(match[1]) > maxNevrVersionLabelLen {
+	v, ok := parseNevrVersion(identity.Version)
+	// Build metadata ("+...") does not identify a build line, so the label drops it.
+	label := strings.TrimPrefix(strings.TrimSuffix(v, semver.Build(v)), "v")
+	if !ok || len(label) > maxNevrVersionLabelLen {
 		return nevrVersionUnknown
 	}
-	if strings.Contains(match[1], nevrDevVersionMarker) {
+	if strings.Contains(label, nevrDevVersionMarker) {
 		return nevrVersionDev
 	}
-	return match[1]
+	return label
 }
 
 // nevrVersionLabeler decides the nevr_version tag value for a login and remembers which versions have

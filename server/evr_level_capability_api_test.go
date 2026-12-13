@@ -39,8 +39,11 @@ func (m listedManifest) Levels() []evr.Symbol { return m }
 
 func TestNevrRuntimeLoadsCDNLevels(t *testing.T) {
 	for version, want := range map[string]bool{
-		"": false, "6.19.0": false, "6.20.0": false, "v6.99.99": false,
+		"": false, "6.19.0": false, "6.20.0": false, "v6.99.99": false, "6.99.9": false,
 		"7.0.0-dev.19334+c330de77b": true, "7.0.0": true, "v7.0.0": true, "7.1.0": true, "10.0.0": true,
+		"7.0": false, "7.4.1-rc.1": true, "7.0.0+abc": true,
+		"v7.0.0-12-g09a0ed6-dirty (09a0ed6 Release signed-release)": true,
+		"7.x.1": false, "07.0.0": false, "x7.0.0": false, "7.0abc": false,
 	} {
 		assert.Equalf(t, want, nevrRuntimeLoadsCDNLevels(version), "%q", version)
 	}
