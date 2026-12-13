@@ -58,10 +58,21 @@ be read at the moment it matters:
 | the status of an issue | a comment on that issue |
 | a defect class worth recognizing again | this file |
 | intended design or behaviour | a `docs/spec-*.md` |
-| the reasoning behind a change | the commit message and the PR body |
+| the reasoning behind a change | the commit message, and the PR body in `.github/pull_request_template.md`'s shape |
 
 Design specs are different and are kept — they describe what the system is
 meant to do, not what happened on a particular afternoon.
+
+## Issues and pull requests follow the templates
+
+A bug is an issue in `.github/ISSUE_TEMPLATE/bug.md`'s shape, starting from what
+happened: the log line, the error or the report. Code that looks wrong is not a bug
+until something breaks. No issue, no PR.
+
+A PR body is `.github/pull_request_template.md` and nothing else: it links the issue,
+says what behaves differently, why each file changes, the test that fails on main, and
+the log line to watch after deploy. No implementation story, no alternatives
+considered, no "noticed, not changed", no generated-by line.
 
 ## Bugs — the ledger is GitHub issues, and `BUGS.md` is gitignored on purpose
 
