@@ -151,11 +151,19 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 		}
 	})
 
-	t.Run("TestCustomLevelRefusedWhenManifestNeverFetched", func(t *testing.T) {
+	t.Run("TestCustomLevelFallsBackToTheModeDefaultWhenManifestNeverFetched", func(t *testing.T) {
 		m := NewLevelManifest(func() string { return "https://manifest.invalid/m.zst" })
-		_, err := resolve(m, evr.ModeCombatPrivate, custom)
-		if err == nil || !strings.Contains(err.Error(), "never fetched") {
-			t.Fatalf("got %v, want a refusal saying the manifest was never fetched", err)
+		for mode, want := range map[evr.Symbol]func(evr.Symbol) bool{
+			evr.ModeCombatPrivate: evr.IsStockLevel,
+			evr.ModeSocialPrivate: func(l evr.Symbol) bool { return l == evr.LevelSocial },
+		} {
+			got, err := resolve(m, mode, evr.LevelSocialXMAS)
+			if mode == evr.ModeCombatPrivate {
+				got, err = resolve(m, mode, custom)
+			}
+			if err != nil || !want(got) {
+				t.Errorf("%v: got (%v, %v), want the mode's default and no error", mode, got, err)
+			}
 		}
 	})
 

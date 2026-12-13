@@ -2824,25 +2824,39 @@ func resolveSessionLevel(ctx context.Context, logger runtime.Logger, manifest le
 		return level, fmt.Errorf("bad request: invalid mode: %v", mode)
 	}
 	if !isLevelSet(level) {
-		if isSocialMode(mode) {
-			return levels[0], nil
-		}
-		// math/rand is fine: game-level selection, not security-sensitive.
-		stock := evr.StockLevelsByMode(mode)
-		if len(stock) == 0 {
-			return levels[0], nil
-		}
-		return stock[rand.Intn(len(stock))], nil
+		return modeDefaultLevel(mode, levels), nil
 	}
 	if isShippedLevel(level) && !slices.Contains(levels, level) {
 		return level, invalidSessionLevelError(fmt.Sprintf("bad request: invalid level `%v` for mode `%v`", level, mode))
 	}
 	if isCDNLevel(level) {
-		if err := checkCustomLevel(ctx, logger, manifest, level); err != nil {
-			return level, err
+		in, loaded := manifest.HasLevel(level)
+		if !loaded {
+			// No manifest has been fetched yet (nakama just started, or the CDN has been unreachable since):
+			// the player gets the mode's default rather than a refusal for our infrastructure.
+			def := modeDefaultLevel(mode, levels)
+			logger.WithFields(map[string]any{"mode": mode.String(), "level": level.String(), "default": def.String()}).Warn("CDN level falls back to the mode's default: no level manifest fetched yet")
+			return def, nil
+		}
+		if !in {
+			return level, invalidSessionLevelError(fmt.Sprintf("bad request: custom level `%v` refused: not in manifest", level))
 		}
 	}
 	return level, nil
+}
+
+// modeDefaultLevel is the level a session of mode gets when none is set: the mode's first level for social
+// modes, otherwise a random stock level of the mode (the first level when the mode has no stock level).
+func modeDefaultLevel(mode evr.Symbol, levels []evr.Symbol) evr.Symbol {
+	if isSocialMode(mode) {
+		return levels[0]
+	}
+	stock := evr.StockLevelsByMode(mode)
+	if len(stock) == 0 {
+		return levels[0]
+	}
+	// math/rand is fine: game-level selection, not security-sensitive.
+	return stock[rand.Intn(len(stock))]
 }
 
 // invalidSessionLevelError is a resolution refusal of the level itself: a level of another mode, or a CDN level
@@ -2851,19 +2865,6 @@ func resolveSessionLevel(ctx context.Context, logger runtime.Logger, manifest le
 type invalidSessionLevelError string
 
 func (e invalidSessionLevelError) Error() string { return string(e) }
-
-// checkCustomLevel refuses a CDN level the manifest does not list. The error names the rule that failed: the
-// level is not in the manifest, or no manifest was ever fetched.
-func checkCustomLevel(ctx context.Context, logger runtime.Logger, manifest levelManifestSource, level evr.Symbol) error {
-	in, loaded := manifest.HasLevel(level)
-	if !loaded {
-		return fmt.Errorf("bad request: custom level `%v` refused: level manifest never fetched, so the level cannot be checked", level)
-	}
-	if !in {
-		return invalidSessionLevelError(fmt.Sprintf("bad request: custom level `%v` refused: not in manifest", level))
-	}
-	return nil
-}
 
 // isShippedLevel reports whether level is in any mode's shipped level list.
 func isShippedLevel(level evr.Symbol) bool {

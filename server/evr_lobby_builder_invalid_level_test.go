@@ -116,8 +116,9 @@ func TestLobbyGameServerAllocate_InvalidLevelRefusedBeforeAnyPrepare(t *testing.
 }
 
 // Only a refusal of the level itself is an invalid level. An unknown mode answers as it did before the
-// resolution moved here (every prepare refused it, so: no available servers), and so does a manifest that was
-// never fetched, which is the CDN's fault, not the level's. A CDN level the manifest does not list is invalid.
+// resolution moved here (every prepare refused it, so: no available servers). A manifest that was never fetched
+// is the CDN's fault, not the level's: the session gets the mode's default level. A CDN level the manifest does
+// not list is invalid.
 func TestLobbyGameServerAllocate_InvalidLevelOnlyForLevelRefusals(t *testing.T) {
 	logger := NewRuntimeGoLogger(NewJSONLogger(os.Stdout, zapcore.ErrorLevel, JSONFormat))
 	custom := evr.ToSymbol("mpl_combat_custom_host_level")
@@ -146,10 +147,17 @@ func TestLobbyGameServerAllocate_InvalidLevelOnlyForLevelRefusals(t *testing.T) 
 			t.Errorf("got %v, want ErrMatchmakingNoAvailableServers", err)
 		}
 	})
-	t.Run("manifest never fetched: no available servers, not an invalid level", func(t *testing.T) {
-		_, err := allocate(t, neverFetched, &MatchSettings{Mode: evr.ModeCombatPrivate, Level: custom})
-		if !errors.Is(err, ErrMatchmakingNoAvailableServers) || IsInvalidLevelError(err) {
-			t.Errorf("got %v, want ErrMatchmakingNoAvailableServers", err)
+	t.Run("manifest never fetched: the mode's default level, not a refusal", func(t *testing.T) {
+		useManifest(t, neverFetched)
+		nk := &prepareFailNK{failures: map[string]string{}, labels: map[string]string{}}
+		nk.add("198.51.100.1", "")
+		settings := &MatchSettings{Mode: evr.ModeCombatPrivate, Level: custom}
+		label, err := LobbyGameServerAllocate(context.Background(), logger, nk, []string{uuid.Must(uuid.NewV4()).String()}, nil, settings, nil, false, false, "", nil)
+		if err != nil || label == nil {
+			t.Fatalf("got (%v, %v), want a match on the mode's default level", label, err)
+		}
+		if !evr.IsStockLevel(settings.Level) {
+			t.Errorf("settings.Level = %v, want a stock combat level", settings.Level)
 		}
 	})
 	t.Run("CDN level not in the manifest: invalid level", func(t *testing.T) {
