@@ -632,7 +632,7 @@ func (p *LobbySessionParameters) BackfillSearchQuery(includeMMR bool, includeMax
 
 	// A find that asked for a level backfills only into lobbies on it. A plain find carries no level (the
 	// follower and mode-rewrite paths in evr_lobby_find.go unset it on purpose) and adds no level term.
-	if isConcreteLevel(p.Level) {
+	if isLevelSet(p.Level) {
 		qparts = append(qparts, fmt.Sprintf("+label.level:%s", p.Level.String()))
 	}
 	// A player, or party, that cannot load CDN levels never backfills into a lobby on one.

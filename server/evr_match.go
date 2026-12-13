@@ -2823,7 +2823,7 @@ func resolveSessionLevel(ctx context.Context, logger runtime.Logger, manifest le
 	if !ok {
 		return level, fmt.Errorf("bad request: invalid mode: %v", mode)
 	}
-	if !isConcreteLevel(level) {
+	if !isLevelSet(level) {
 		if isSocialMode(mode) {
 			return levels[0], nil
 		}

@@ -82,8 +82,8 @@ func TestSelectNextMap_NeverRotatesIntoACDNLevel(t *testing.T) {
 	assert.Len(t, seen, 4)
 }
 
-// The backfill query carries +label.level only for a concrete level.
-func TestBackfillSearchQuery_LevelTermOnlyForAConcreteLevel(t *testing.T) {
+// The backfill query carries +label.level only for a set level.
+func TestBackfillSearchQuery_LevelTermOnlyForASetLevel(t *testing.T) {
 	params := func(level evr.Symbol) *LobbySessionParameters {
 		return &LobbySessionParameters{Mode: evr.ModeSocialPublic, Level: level, GroupID: uuid.Must(uuid.NewV4()), MatchmakingTimestamp: time.Now().UTC(), PartySize: atomic.NewInt64(1)}
 	}

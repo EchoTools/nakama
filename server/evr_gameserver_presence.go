@@ -106,7 +106,7 @@ func (g *GameServerPresence) IsPriorityFor(mode evr.Symbol) bool {
 // server that reports no installed levels is eligible; one that reports a list
 // without the level is skipped.
 func (g *GameServerPresence) CanHostLevel(level evr.Symbol) bool {
-	if !isConcreteLevel(level) {
+	if !isLevelSet(level) {
 		return true
 	}
 	if isCDNLevel(level) && !g.HostsCustomLevels() {

@@ -167,7 +167,7 @@ func boundHeadsetMetricTag(raw string) string {
 // mode's list keeps its name, no level is "unspecified", anything else is
 // metricTagOther.
 func boundLevelMetricTag(level evr.Symbol) string {
-	if !isConcreteLevel(level) {
+	if !isLevelSet(level) {
 		return "unspecified"
 	}
 	if isShippedLevel(level) {

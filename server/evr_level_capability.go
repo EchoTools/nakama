@@ -35,16 +35,16 @@ func nevrRuntimeLoadsCDNLevels(version string) bool {
 	return semver.Compare(release, cdnLevelMinRuntime) >= 0
 }
 
-// isConcreteLevel reports whether level names a level, rather than "none chosen" (unset, unspecified or
+// isLevelSet reports whether a level was set, rather than left unset (unspecified or
 // unloaded).
-func isConcreteLevel(level evr.Symbol) bool {
+func isLevelSet(level evr.Symbol) bool {
 	return level != evr.LevelUnspecified && level != evr.LevelUnloaded
 }
 
-// isCDNLevel reports whether level is a concrete level outside evr.StockLevels. Any such level needs
+// isCDNLevel reports whether level is a set level outside evr.StockLevels. Any such level needs
 // nevr-runtime 7.0.0+; whether it may be used at all is the manifest's call (resolveSessionLevel).
 func isCDNLevel(level evr.Symbol) bool {
-	return isConcreteLevel(level) && !evr.IsStockLevel(level)
+	return isLevelSet(level) && !evr.IsStockLevel(level)
 }
 
 // CanLoadLevel reports whether the session's game client can load level: always for a stock level or no
