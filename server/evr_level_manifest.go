@@ -22,9 +22,9 @@ import (
 )
 
 const (
-	// DefaultLevelManifestURL is the alpha channel of the nevr CDN: a zstd-compressed JSON document. It is
-	// used when ServiceSettingsData.LevelManifestURL is empty.
-	DefaultLevelManifestURL = "https://cargo.echo.taxi/v2/channels/alpha/manifest.json.zst"
+	// DefaultCDNManifestURL is the alpha channel of the nevr CDN: a zstd-compressed JSON document. It is
+	// used when ServiceSettingsData.CDNManifestURL is empty.
+	DefaultCDNManifestURL = "https://cargo.echo.taxi/v2/channels/alpha/manifest.json.zst"
 
 	// levelManifestRefetchInterval is how often the background refresh asks the CDN for the manifest.
 	levelManifestRefetchInterval = 60 * time.Second
@@ -45,7 +45,7 @@ type levelManifestSource interface {
 }
 
 // customLevelManifest is the process-wide manifest the session path consults.
-var customLevelManifest levelManifestSource = NewLevelManifest(func() string { return ServiceSettings().LevelManifestURL })
+var customLevelManifest levelManifestSource = NewLevelManifest(func() string { return ServiceSettings().CDNManifestURL })
 
 // levelManifestSnapshot is one fetched manifest: its level set, the URL it came from and that response's
 // ETag. A snapshot is never changed; a refresh replaces it.
@@ -70,7 +70,7 @@ type LevelManifest struct {
 }
 
 // NewLevelManifest returns a manifest that reads url() on every fetch; an empty URL means
-// DefaultLevelManifestURL. It holds nothing until Start or Refresh fetches.
+// DefaultCDNManifestURL. It holds nothing until Start or Refresh fetches.
 func NewLevelManifest(url func() string) *LevelManifest {
 	return &LevelManifest{url: url, fetch: fetchLevelManifestFrame}
 }
@@ -134,7 +134,7 @@ func (m *LevelManifest) Stop() {
 func (m *LevelManifest) Refresh(ctx context.Context, logger runtime.Logger) (int, error) {
 	url := m.url()
 	if url == "" {
-		url = DefaultLevelManifestURL
+		url = DefaultCDNManifestURL
 	}
 	prev := m.current.Load()
 	etag := ""
