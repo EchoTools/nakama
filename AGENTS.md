@@ -57,11 +57,11 @@ be read at the moment it matters:
 | why a setting is off, or a constant has that value | a comment at the declaration |
 | the status of an issue | a comment on that issue |
 | a defect class worth recognizing again | this file |
-| intended design or behaviour | a `docs/spec-*.md` |
+| intended design or behaviour | the code itself: names, types and tests; a comment where the code can't say it |
 | the reasoning behind a change | the commit message and the PR body |
 
-Design specs are different and are kept — they describe what the system is
-meant to do, not what happened on a particular afternoon.
+No spec documents beside the code. A spec is a second copy of the behaviour that
+nothing keeps in sync; the tests are the spec, and they fail when it drifts.
 
 ## Bugs — the ledger is GitHub issues, and `BUGS.md` is gitignored on purpose
 
