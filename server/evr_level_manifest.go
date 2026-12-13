@@ -3,9 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heroiclabs/nakama-common/runtime"
@@ -27,7 +26,7 @@ const (
 	// used when ServiceSettingsData.LevelManifestURL is empty.
 	DefaultLevelManifestURL = "https://cargo.echo.taxi/v2/channels/alpha/manifest.json.zst"
 
-	// levelManifestRefetchInterval is the least time between two fetch attempts, successful or not.
+	// levelManifestRefetchInterval is how often the background refresh asks the CDN for the manifest.
 	levelManifestRefetchInterval = 60 * time.Second
 	levelManifestFetchTimeout    = 10 * time.Second
 	// levelManifestMaxFrameBytes and levelManifestMaxDecodedBytes bound a hostile or broken CDN response.
@@ -42,199 +41,194 @@ const (
 // levelManifestSource answers whether a level is in the CDN manifest.
 type levelManifestSource interface {
 	// HasLevel reports whether level is in the manifest, and loaded=false when no manifest was ever fetched.
-	HasLevel(ctx context.Context, logger runtime.Logger, level evr.Symbol) (in, loaded bool)
+	HasLevel(level evr.Symbol) (in, loaded bool)
 }
 
 // customLevelManifest is the process-wide manifest the session path consults.
 var customLevelManifest levelManifestSource = NewLevelManifest(func() string { return ServiceSettings().LevelManifestURL })
 
-// LevelManifest is the set of level names in the nevr CDN manifest. It is fetched lazily by the first
-// lookup, refetched no more than once per levelManifestRefetchInterval, and cached by the sha256 of the
-// manifest frame. A failed fetch keeps the last good set.
+// levelManifestSnapshot is one fetched manifest: its level set, the URL it came from and that response's
+// ETag. A snapshot is never changed; a refresh replaces it.
+type levelManifestSnapshot struct {
+	levels map[evr.Symbol]struct{}
+	url    string
+	etag   string
+}
+
+// LevelManifest is the set of level names in the nevr CDN manifest. A background refresh (Start) fetches it
+// every levelManifestRefetchInterval, and Refresh fetches it on demand; each replaces the snapshot. A lookup
+// reads the snapshot and never waits on the CDN. A failed fetch keeps the last good snapshot.
 type LevelManifest struct {
-	url   func() string
-	fetch func(ctx context.Context, url string) ([]byte, error)
-	now   func() time.Time
+	url func() string
+	// fetch GETs url, sending etag as If-None-Match when it is not empty. A 304 is a nil frame and a nil error.
+	fetch func(ctx context.Context, url, etag string) (frame []byte, newETag string, err error)
 
-	fetchMu sync.Mutex // serialises fetches so concurrent lookups share one
+	current atomic.Pointer[levelManifestSnapshot]
 
-	mu        sync.Mutex // guards the fields below
-	set       map[evr.Symbol]struct{}
-	frameSHA  string
-	nextFetch time.Time
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // NewLevelManifest returns a manifest that reads url() on every fetch; an empty URL means
-// DefaultLevelManifestURL.
+// DefaultLevelManifestURL. It holds nothing until Start or Refresh fetches.
 func NewLevelManifest(url func() string) *LevelManifest {
-	return &LevelManifest{url: url, fetch: newLevelManifestFetcher(), now: time.Now}
+	return &LevelManifest{url: url, fetch: fetchLevelManifestFrame}
 }
 
 // HasLevel implements levelManifestSource.
-func (m *LevelManifest) HasLevel(ctx context.Context, logger runtime.Logger, level evr.Symbol) (in, loaded bool) {
-	m.refreshIfDue(ctx, logger)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.set == nil {
+func (m *LevelManifest) HasLevel(level evr.Symbol) (in, loaded bool) {
+	snap := m.current.Load()
+	if snap == nil {
 		return false, false
 	}
-	_, in = m.set[level]
+	_, in = snap.levels[level]
 	return in, true
 }
 
-// Levels is the level set as last fetched, without fetching: empty when none was ever fetched.
+// Levels is the level set as last fetched: empty when none was ever fetched.
 func (m *LevelManifest) Levels() []evr.Symbol {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]evr.Symbol, 0, len(m.set))
-	for level := range m.set {
+	snap := m.current.Load()
+	if snap == nil {
+		return nil
+	}
+	out := make([]evr.Symbol, 0, len(snap.levels))
+	for level := range snap.levels {
 		out = append(out, level)
 	}
 	return out
 }
 
-func (m *LevelManifest) refreshIfDue(ctx context.Context, logger runtime.Logger) {
-	m.fetchMu.Lock()
-	defer m.fetchMu.Unlock()
+// Start refreshes now and then every levelManifestRefetchInterval in the background, until ctx is done or
+// Stop is called. It does not wait for a fetch.
+func (m *LevelManifest) Start(ctx context.Context, logger runtime.Logger) {
+	runCtx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
+	m.done = make(chan struct{})
+	go func() {
+		defer close(m.done)
+		ticker := time.NewTicker(levelManifestRefetchInterval)
+		defer ticker.Stop()
+		for {
+			_, _ = m.Refresh(runCtx, logger) // failure is logged inside Refresh
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
 
-	m.mu.Lock()
-	if m.now().Before(m.nextFetch) {
-		m.mu.Unlock()
+// Stop ends the background refresh and waits for it.
+func (m *LevelManifest) Stop() {
+	if m == nil || m.cancel == nil {
 		return
 	}
-	m.nextFetch = m.now().Add(levelManifestRefetchInterval)
-	m.mu.Unlock()
+	m.cancel()
+	<-m.done
+}
 
+// Refresh fetches the manifest now, conditionally on the last response's ETag, and returns the number of
+// levels held afterwards. A 304 keeps the snapshot; a 200 replaces it. A failed or rejected fetch keeps the
+// last good snapshot and is logged.
+func (m *LevelManifest) Refresh(ctx context.Context, logger runtime.Logger) (int, error) {
 	url := m.url()
 	if url == "" {
 		url = DefaultLevelManifestURL
 	}
-	frame, err := m.fetch(ctx, url)
+	prev := m.current.Load()
+	etag := ""
+	if prev != nil && prev.url == url {
+		etag = prev.etag
+	}
+	frame, newETag, err := m.fetch(ctx, url, etag)
 	if err != nil {
-		if ctx.Err() != nil {
-			// The caller's context ended; that says nothing about the CDN, so the window is not spent.
-			m.mu.Lock()
-			m.nextFetch = time.Time{}
-			m.mu.Unlock()
-		}
-		m.logRefreshFailure(logger, url, "fetch failed", err)
-		return
+		LogWarn(logger, "Level manifest refresh failed: fetch failed", zap.String("url", url), zap.Int("levels_kept", heldLevels(prev)), zap.Error(err))
+		return heldLevels(prev), err
 	}
-	sum := sha256.Sum256(frame)
-	frameSHA := hex.EncodeToString(sum[:])
-
-	m.mu.Lock()
-	unchanged := m.set != nil && m.frameSHA == frameSHA
-	m.mu.Unlock()
-	if unchanged {
-		return
+	if frame == nil {
+		return heldLevels(prev), nil
 	}
-
 	set, err := parseLevelManifest(frame)
 	if err != nil {
-		m.logRefreshFailure(logger, url, "manifest rejected", err)
-		return
+		LogWarn(logger, "Level manifest refresh failed: manifest rejected", zap.String("url", url), zap.Int("levels_kept", heldLevels(prev)), zap.Error(err))
+		return heldLevels(prev), err
 	}
-	m.mu.Lock()
-	m.set, m.frameSHA = set, frameSHA
-	m.mu.Unlock()
-	LogInfo(logger, "Level manifest loaded", zap.String("url", url), zap.String("frame_sha256", frameSHA), zap.Int("levels", len(set)))
+	m.current.Store(&levelManifestSnapshot{levels: set, url: url, etag: newETag})
+	LogInfo(logger, "Level manifest loaded", zap.String("url", url), zap.String("etag", newETag), zap.Int("levels", len(set)))
+	return len(set), nil
 }
 
-// Refresh fetches the manifest now, whatever is left of the refetch window, and reports the level set it
-// holds afterwards. A failed fetch keeps the last good set, as a timed refresh does.
-func (m *LevelManifest) Refresh(ctx context.Context, logger runtime.Logger) (levels int, frameSHA string) {
-	m.mu.Lock()
-	m.nextFetch = time.Time{}
-	m.mu.Unlock()
-	m.refreshIfDue(ctx, logger)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.set), m.frameSHA
+func heldLevels(snap *levelManifestSnapshot) int {
+	if snap == nil {
+		return 0
+	}
+	return len(snap.levels)
 }
 
 // LevelManifestRefreshRPC refetches the CDN level manifest now, for when a new one is published, instead of
-// waiting out the refetch window.
+// waiting for the background refresh.
 func LevelManifestRefreshRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
 	m, ok := customLevelManifest.(*LevelManifest)
 	if !ok {
 		return "", runtime.NewError("no level manifest to refresh", 13)
 	}
-	levels, frameSHA := m.Refresh(ctx, logger)
-	out, err := json.Marshal(map[string]any{"levels": levels, "frame_sha256": frameSHA})
+	levels, err := m.Refresh(ctx, logger)
+	if err != nil {
+		return "", runtime.NewError(fmt.Sprintf("level manifest refresh failed: %v", err), 14)
+	}
+	out, err := json.Marshal(map[string]any{"levels": levels})
 	if err != nil {
 		return "", runtime.NewError(err.Error(), 13)
 	}
 	return string(out), nil
 }
 
-func (m *LevelManifest) logRefreshFailure(logger runtime.Logger, url, msg string, err error) {
-	m.mu.Lock()
-	kept := len(m.set)
-	m.mu.Unlock()
-	// The last good set (if any) stays in force; with none, custom levels are refused.
-	LogWarn(logger, "Level manifest refresh failed: "+msg, zap.String("url", url), zap.Int("levels_kept", kept), zap.Error(err))
+// fetchLevelManifestFrame GETs the manifest frame, sending etag as If-None-Match when it is not empty. A 304
+// is a nil frame and a nil error.
+func fetchLevelManifestFrame(ctx context.Context, url, etag string) ([]byte, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, levelManifestFetchTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, etag, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("manifest fetch: status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, levelManifestMaxFrameBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(body) > levelManifestMaxFrameBytes {
+		return nil, "", fmt.Errorf("manifest fetch: frame exceeds %d bytes", levelManifestMaxFrameBytes)
+	}
+	return body, resp.Header.Get("ETag"), nil
 }
 
-// newLevelManifestFetcher returns a fetch that sends the last frame's ETag as If-None-Match. On a 304 it
-// returns the frame it already holds, so an unchanged manifest is not downloaded again.
-func newLevelManifestFetcher() func(ctx context.Context, url string) ([]byte, error) {
-	var (
-		mu      sync.Mutex
-		lastURL string
-		etag    string
-		frame   []byte
-	)
-	return func(ctx context.Context, url string) ([]byte, error) {
-		ctx, cancel := context.WithTimeout(ctx, levelManifestFetchTimeout)
-		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return nil, err
-		}
-		mu.Lock()
-		if url == lastURL && etag != "" {
-			req.Header.Set("If-None-Match", etag)
-		}
-		mu.Unlock()
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNotModified {
-			mu.Lock()
-			defer mu.Unlock()
-			if url != lastURL || frame == nil {
-				return nil, fmt.Errorf("manifest fetch: 304 with no frame held for %s", url)
-			}
-			return frame, nil
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("manifest fetch: status %d", resp.StatusCode)
-		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, levelManifestMaxFrameBytes+1))
-		if err != nil {
-			return nil, err
-		}
-		if len(body) > levelManifestMaxFrameBytes {
-			return nil, fmt.Errorf("manifest fetch: frame exceeds %d bytes", levelManifestMaxFrameBytes)
-		}
-		mu.Lock()
-		lastURL, etag, frame = url, resp.Header.Get("ETag"), body
-		mu.Unlock()
-		return body, nil
-	}
-}
+// levelManifestDecoder is the one zstd decoder every parse shares; DecodeAll is safe to call concurrently.
+var levelManifestDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
+	return zstd.NewReader(nil, zstd.WithDecoderMaxMemory(levelManifestMaxDecodedBytes))
+})
 
 // parseLevelManifest decodes a manifest frame and returns the name of every level-root entry in any label.
 // A manifest with no level at all is an error: it is a malformed document far more often than an empty channel.
 func parseLevelManifest(frame []byte) (map[evr.Symbol]struct{}, error) {
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(levelManifestMaxDecodedBytes))
+	dec, err := levelManifestDecoder()
 	if err != nil {
 		return nil, err
 	}
-	defer dec.Close()
 	raw, err := dec.DecodeAll(frame, nil)
 	if err != nil {
 		return nil, fmt.Errorf("decode manifest frame: %w", err)

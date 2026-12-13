@@ -136,7 +136,9 @@ func TestLobbyGameServerAllocate_InvalidLevelOnlyForLevelRefusals(t *testing.T) 
 		return nk, err
 	}
 	neverFetched := NewLevelManifest(func() string { return "https://manifest.invalid/m.zst" })
-	neverFetched.fetch = func(context.Context, string) ([]byte, error) { return nil, errors.New("dial: no route") }
+	neverFetched.fetch = func(context.Context, string, string) ([]byte, string, error) {
+		return nil, "", errors.New("dial: no route")
+	}
 
 	t.Run("unknown mode: no available servers, not an invalid level", func(t *testing.T) {
 		_, err := allocate(t, listedManifest{}, &MatchSettings{Mode: evr.ToSymbol("not_a_mode"), Level: evr.LevelArena})

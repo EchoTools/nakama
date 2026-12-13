@@ -313,6 +313,11 @@ func NewEvrPipeline(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 	evrPipeline.cloudflareRanges = NewCloudflareRangesFromNakama(logger, nk)
 	evrPipeline.cloudflareRanges.Start(ctx)
 
+	// The CDN level manifest refreshes in the background; a level lookup only reads the last snapshot.
+	if m, ok := customLevelManifest.(*LevelManifest); ok {
+		m.Start(ctx, NewRuntimeGoLogger(logger))
+	}
+
 	// Create and store the early quit message trigger for sending SNS messages to players
 	earlyQuitMessageTrigger := NewSNSEarlyQuitMessageTrigger(evrPipeline, logger, nk, db)
 	evrPipeline.earlyQuitMessageTrigger = earlyQuitMessageTrigger
@@ -420,6 +425,9 @@ func DetermineServiceIPs(ctx context.Context) (intIP net.IP, extIP net.IP, err e
 
 func (p *EvrPipeline) Stop() {
 	p.cloudflareRanges.Stop()
+	if m, ok := customLevelManifest.(*LevelManifest); ok {
+		m.Stop()
+	}
 	if p.earlyQuitMessageTrigger != nil {
 		p.earlyQuitMessageTrigger.Stop()
 	}

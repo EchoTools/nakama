@@ -31,7 +31,7 @@ func useManifest(t *testing.T, m levelManifestSource) {
 // listedManifest is a fetched manifest listing exactly its levels; it never fetches.
 type listedManifest []evr.Symbol
 
-func (m listedManifest) HasLevel(_ context.Context, _ runtime.Logger, level evr.Symbol) (bool, bool) {
+func (m listedManifest) HasLevel(level evr.Symbol) (bool, bool) {
 	return slices.Contains(m, level), true
 }
 

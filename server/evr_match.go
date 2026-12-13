@@ -2855,7 +2855,7 @@ func (e invalidSessionLevelError) Error() string { return string(e) }
 // checkCustomLevel refuses a CDN level the manifest does not list. The error names the rule that failed: the
 // level is not in the manifest, or no manifest was ever fetched.
 func checkCustomLevel(ctx context.Context, logger runtime.Logger, manifest levelManifestSource, level evr.Symbol) error {
-	in, loaded := manifest.HasLevel(ctx, logger, level)
+	in, loaded := manifest.HasLevel(level)
 	if !loaded {
 		return fmt.Errorf("bad request: custom level `%v` refused: level manifest never fetched, so the level cannot be checked", level)
 	}

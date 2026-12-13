@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/heroiclabs/nakama-common/runtime"
 	"github.com/heroiclabs/nakama/v3/server/evr"
@@ -71,23 +69,24 @@ func manifestFrame(t testing.TB, levels []evr.Symbol, other ...uint64) []byte {
 	return buf.Bytes()
 }
 
-// fakeClock is a settable clock for the manifest refetch window.
-type fakeClock struct{ t time.Time }
-
-func (c *fakeClock) now() time.Time { return c.t }
-
-// manifestWith is a LevelManifest whose fetch serves frame and counts fetches; the clock is the returned one.
-func manifestWith(t testing.TB, frame []byte) (*LevelManifest, *fakeClock, *int) {
+// manifestWith is a LevelManifest that has fetched frame once; its fetch serves frame with ETag "e1", answers
+// 304 to "e1", and counts fetches from here on (the count starts at 0).
+func manifestWith(t testing.TB, frame []byte) (*LevelManifest, *int) {
 	t.Helper()
-	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	fetches := 0
 	m := NewLevelManifest(func() string { return "https://manifest.invalid/m.zst" })
-	m.now = clock.now
-	m.fetch = func(context.Context, string) ([]byte, error) {
+	m.fetch = func(_ context.Context, _ string, etag string) ([]byte, string, error) {
 		fetches++
-		return frame, nil
+		if etag == "e1" {
+			return nil, etag, nil
+		}
+		return frame, "e1", nil
 	}
-	return m, clock, &fetches
+	if _, err := m.Refresh(context.Background(), levelTestLogger()); err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	fetches = 0
+	return m, &fetches
 }
 
 func levelTestLogger() runtime.Logger { return NewRuntimeGoLogger(zap.NewNop()) }
@@ -102,7 +101,7 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 	}
 
 	t.Run("TestShippedLevelPassesAsBefore", func(t *testing.T) {
-		m, _, fetches := manifestWith(t, frame)
+		m, fetches := manifestWith(t, frame)
 		got, err := resolve(m, evr.ModeCombatPrivate, evr.LevelGauss)
 		if err != nil || got != evr.LevelGauss {
 			t.Errorf("got (%v, %v), want (%v, nil)", got, err, evr.LevelGauss)
@@ -116,14 +115,14 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 	})
 
 	t.Run("TestUnknownModeStillRefused", func(t *testing.T) {
-		m, _, _ := manifestWith(t, frame)
+		m, _ := manifestWith(t, frame)
 		if _, err := resolve(m, evr.ToSymbol("not_a_mode"), custom); err == nil {
 			t.Fatal("unknown mode accepted")
 		}
 	})
 
 	t.Run("TestUnsetLevelStillBecomesShippedLevel", func(t *testing.T) {
-		m, _, fetches := manifestWith(t, frame)
+		m, fetches := manifestWith(t, frame)
 		got, err := resolve(m, evr.ModeSocialPrivate, evr.LevelUnspecified)
 		if err != nil || got != evr.LevelSocial {
 			t.Fatalf("got (%v, %v), want (%v, nil)", got, err, evr.LevelSocial)
@@ -134,7 +133,7 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 	})
 
 	t.Run("TestCustomLevelInManifestPasses", func(t *testing.T) {
-		m, _, _ := manifestWith(t, frame)
+		m, _ := manifestWith(t, frame)
 		got, err := resolve(m, evr.ModeCombatPrivate, custom)
 		if err != nil || got != custom {
 			t.Errorf("got (%v, %v), want (%v, nil)", got, err, custom)
@@ -142,7 +141,7 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 	})
 
 	t.Run("TestCustomLevelNotInManifestRefused", func(t *testing.T) {
-		m, _, _ := manifestWith(t, frame)
+		m, _ := manifestWith(t, frame)
 		_, err := resolve(m, evr.ModeCombatPrivate, notListed)
 		if err == nil {
 			t.Fatal("level absent from the manifest accepted")
@@ -154,7 +153,6 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 
 	t.Run("TestCustomLevelRefusedWhenManifestNeverFetched", func(t *testing.T) {
 		m := NewLevelManifest(func() string { return "https://manifest.invalid/m.zst" })
-		m.fetch = func(context.Context, string) ([]byte, error) { return nil, errors.New("dial: no route") }
 		_, err := resolve(m, evr.ModeCombatPrivate, custom)
 		if err == nil || !strings.Contains(err.Error(), "never fetched") {
 			t.Fatalf("got %v, want a refusal saying the manifest was never fetched", err)
@@ -164,20 +162,20 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 	// mpl_lobby_xmas is in the social modes' lists, and being there does not exempt it from the manifest:
 	// it is a CDN level all the same.
 	t.Run("TestXmasIsASocialCDNLevel", func(t *testing.T) {
-		m, _, fetches := manifestWith(t, frame)
+		m, fetches := manifestWith(t, frame)
 		for _, mode := range []evr.Symbol{evr.ModeSocialPublic, evr.ModeSocialPrivate, evr.ModeSocialNPE} {
 			got, err := resolve(m, mode, evr.LevelSocialXMAS)
 			if err != nil || got != evr.LevelSocialXMAS {
 				t.Errorf("%v: got (%v, %v), want (%v, nil)", mode, got, err, evr.LevelSocialXMAS)
 			}
 		}
-		if *fetches == 0 {
-			t.Error("mpl_lobby_xmas passed without the manifest being consulted")
+		if *fetches != 0 {
+			t.Errorf("lookups fetched the manifest %d times; only a refresh fetches", *fetches)
 		}
 		if _, err := resolve(m, evr.ModeArenaPrivate, evr.LevelSocialXMAS); err == nil {
 			t.Error("mpl_lobby_xmas accepted for arena")
 		}
-		absent, _, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
+		absent, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
 		if _, err := resolve(absent, evr.ModeSocialPrivate, evr.LevelSocialXMAS); err == nil {
 			t.Error("mpl_lobby_xmas accepted while the manifest does not list it")
 		}
@@ -188,7 +186,7 @@ func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
 // mode becomes a stock level.
 func TestResolveSessionLevel_UnsetNeverBecomesACDNLevel(t *testing.T) {
 	ctx := context.Background()
-	m, _, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{evr.LevelSocialXMAS}))
+	m, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{evr.LevelSocialXMAS}))
 	for _, mode := range []evr.Symbol{evr.ModeSocialPublic, evr.ModeSocialPrivate, evr.ModeSocialNPE} {
 		for _, unset := range []evr.Symbol{evr.LevelUnspecified, evr.LevelUnloaded} {
 			for range 200 {
@@ -209,178 +207,122 @@ func TestResolveSessionLevel_UnsetNeverBecomesACDNLevel(t *testing.T) {
 	}
 }
 
-// A fetch that fails because the caller's context ended says nothing about the CDN, so it must not spend the
-// 60 s window: the next lookup, with a live context, fetches.
-func TestLevelManifest_CancelledContextDoesNotSpendWindow(t *testing.T) {
-	custom := evr.ToSymbol("mpl_combat_custom_host_level")
-	m, _, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
-	good := m.fetch
-	m.fetch = func(ctx context.Context, url string) ([]byte, error) {
-		if err := ctx.Err(); err != nil {
-			*fetches++
-			return nil, err
-		}
-		return good(ctx, url)
-	}
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, loaded := m.HasLevel(cancelled, levelTestLogger(), custom); loaded {
-		t.Fatal("a cancelled fetch loaded a set")
-	}
-	if in, loaded := m.HasLevel(context.Background(), levelTestLogger(), custom); !in || !loaded {
-		t.Fatalf("the lookup after a cancelled fetch: in=%v loaded=%v, want the manifest fetched now", in, loaded)
-	}
-}
-
-func TestLevelManifest_FailedFetchKeepsLastGoodSet(t *testing.T) {
-	ctx := context.Background()
-	custom := evr.ToSymbol("mpl_combat_custom_host_level")
-	m, clock, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
-	if in, loaded := m.HasLevel(ctx, levelTestLogger(), custom); !in || !loaded {
-		t.Fatalf("first fetch: in=%v loaded=%v", in, loaded)
-	}
-	fail := true
-	m.fetch = func(context.Context, string) ([]byte, error) {
-		*fetches++
-		if fail {
-			return nil, errors.New("503 from CDN")
-		}
-		return manifestFrame(t, []evr.Symbol{evr.ToSymbol("mpl_replacement")}), nil
-	}
-	clock.t = clock.t.Add(61 * time.Second)
-	before := *fetches
-	if in, loaded := m.HasLevel(ctx, levelTestLogger(), custom); !in || !loaded {
-		t.Errorf("after a failed refetch: in=%v loaded=%v, want the last good set kept", in, loaded)
-	}
-	if *fetches != before+1 {
-		t.Errorf("a due refetch ran %d fetches, want 1", *fetches-before)
-	}
-	// A garbled frame is a failed fetch as well.
-	m.fetch = func(context.Context, string) ([]byte, error) { *fetches++; return []byte("not zstd"), nil }
-	clock.t = clock.t.Add(61 * time.Second)
-	before = *fetches
-	if in, _ := m.HasLevel(ctx, levelTestLogger(), custom); !in {
-		t.Error("an undecodable frame replaced the last good set")
-	}
-	if *fetches != before+1 {
-		t.Errorf("the undecodable frame case ran %d fetches, want 1", *fetches-before)
-	}
-	// A manifest that decodes to no levels is not trusted over a set that has them.
-	m.fetch = func(context.Context, string) ([]byte, error) { *fetches++; return manifestFrame(t, nil), nil }
-	clock.t = clock.t.Add(61 * time.Second)
-	before = *fetches
-	if in, _ := m.HasLevel(ctx, levelTestLogger(), custom); !in {
-		t.Error("a manifest with no levels replaced the last good set")
-	}
-	if *fetches != before+1 {
-		t.Errorf("the empty manifest case ran %d fetches, want 1", *fetches-before)
-	}
-	// A good fetch afterwards still replaces it.
-	fail = false
-	m.fetch = func(context.Context, string) ([]byte, error) {
-		return manifestFrame(t, []evr.Symbol{evr.ToSymbol("mpl_replacement")}), nil
-	}
-	clock.t = clock.t.Add(61 * time.Second)
-	if in, _ := m.HasLevel(ctx, levelTestLogger(), custom); in {
-		t.Error("a good refetch did not replace the set")
-	}
-}
-
-func TestLevelManifest_RefetchWindowAndFrameCache(t *testing.T) {
-	ctx := context.Background()
-	custom := evr.ToSymbol("mpl_combat_custom_host_level")
-	m, clock, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
-	for range 5 {
-		m.HasLevel(ctx, levelTestLogger(), custom)
-	}
-	if *fetches != 1 {
-		t.Fatalf("5 lookups inside the window ran %d fetches, want 1", *fetches)
-	}
-	window := levelManifestRefetchInterval
-	clock.t = clock.t.Add(window - time.Second)
-	m.HasLevel(ctx, levelTestLogger(), custom)
-	if *fetches != 1 {
-		t.Fatalf("a lookup a second before the window ends ran a refetch")
-	}
-	clock.t = clock.t.Add(2 * time.Second)
-	m.HasLevel(ctx, levelTestLogger(), custom)
-	if *fetches != 2 {
-		t.Fatalf("a lookup a second after the window ran %d fetches in total, want 2", *fetches)
-	}
-	// The same frame is not decoded again: its sha256 is the cache key.
-	m.mu.Lock()
-	set := reflect.ValueOf(m.set).Pointer()
-	m.mu.Unlock()
-	clock.t = clock.t.Add(window + time.Second)
-	m.HasLevel(ctx, levelTestLogger(), custom)
-	m.mu.Lock()
-	again := reflect.ValueOf(m.set).Pointer()
-	m.mu.Unlock()
-	if *fetches != 3 || set != again {
-		t.Errorf("an identical frame was decoded again (fetches=%d, same set=%v)", *fetches, set == again)
-	}
-}
-
 func TestLevelManifest_ParseLevelRootsOnly(t *testing.T) {
 	xmas := evr.ToSymbol("mpl_lobby_xmas")
 	if xmas != evr.Symbol(0x502bb0dd84567391) {
 		t.Fatalf("mpl_lobby_xmas hashes to %#x", uint64(xmas))
 	}
 	other := uint64(0x2dfe2e7610506f03)
-	m, _, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{xmas}, other))
-	ctx := context.Background()
-	if in, _ := m.HasLevel(ctx, levelTestLogger(), xmas); !in {
+	m, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{xmas}, other))
+	if in, _ := m.HasLevel(xmas); !in {
 		t.Error("mpl_lobby_xmas is not in the set")
 	}
-	if in, _ := m.HasLevel(ctx, levelTestLogger(), evr.Symbol(other)); in {
+	if in, _ := m.HasLevel(evr.Symbol(other)); in {
 		t.Error("an entry of another type counted as a level")
 	}
 }
 
-// An unchanged manifest is not downloaded again: the second fetch sends the ETag and the CDN answers 304,
-// and the fetch returns the frame it already holds. Another URL does not get the first one's ETag.
-func TestLevelManifestFetch_SendsTheETagAndReusesTheFrameOn304(t *testing.T) {
-	var full, notModified int
+// A level lookup never calls the CDN: it reads the last snapshot.
+func TestLevelManifest_LookupsNeverFetch(t *testing.T) {
+	custom := evr.ToSymbol("mpl_combat_custom_host_level")
+	m, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
+	for range 1000 {
+		if in, loaded := m.HasLevel(custom); !in || !loaded {
+			t.Fatalf("HasLevel = (%v, %v), want (true, true)", in, loaded)
+		}
+	}
+	if *fetches != 0 {
+		t.Errorf("1000 lookups ran %d fetches, want 0", *fetches)
+	}
+}
+
+// A refresh sends the last ETag; a 304 keeps the snapshot as it is, and a new frame replaces it.
+func TestLevelManifest_RefreshKeepsOn304AndReplacesOnNewFrame(t *testing.T) {
+	old, renamed := evr.ToSymbol("mpl_old_level"), evr.ToSymbol("mpl_new_level")
+	m, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{old}))
+	before := m.current.Load()
+	if _, err := m.Refresh(context.Background(), levelTestLogger()); err != nil || *fetches != 1 {
+		t.Fatalf("refresh: err=%v fetches=%d", err, *fetches)
+	}
+	if m.current.Load() != before {
+		t.Error("a 304 replaced the snapshot")
+	}
+	m.fetch = func(context.Context, string, string) ([]byte, string, error) {
+		return manifestFrame(t, []evr.Symbol{renamed}), "e2", nil
+	}
+	if n, err := m.Refresh(context.Background(), levelTestLogger()); err != nil || n != 1 {
+		t.Fatalf("refresh with a new frame: n=%d err=%v", n, err)
+	}
+	if in, _ := m.HasLevel(renamed); !in {
+		t.Error("the new frame's level is not held")
+	}
+	if in, _ := m.HasLevel(old); in {
+		t.Error("the old frame's level is still held")
+	}
+}
+
+// A failed or rejected refresh keeps the last good snapshot and reports the error.
+func TestLevelManifest_FailedRefreshKeepsLastGoodSet(t *testing.T) {
+	custom := evr.ToSymbol("mpl_combat_custom_host_level")
+	m, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
+	for name, fetch := range map[string]func(context.Context, string, string) ([]byte, string, error){
+		"fetch error": func(context.Context, string, string) ([]byte, string, error) {
+			return nil, "", errors.New("dial: no route")
+		},
+		"rejected frame": func(context.Context, string, string) ([]byte, string, error) { return []byte("not zstd"), "e9", nil },
+	} {
+		m.fetch = fetch
+		if _, err := m.Refresh(context.Background(), levelTestLogger()); err == nil {
+			t.Errorf("%s: refresh reported no error", name)
+		}
+		if in, loaded := m.HasLevel(custom); !in || !loaded {
+			t.Errorf("%s: last good set lost: in=%v loaded=%v", name, in, loaded)
+		}
+	}
+}
+
+// The fetch sends If-None-Match and reads a 304 as a nil frame with the same ETag.
+func TestFetchLevelManifestFrame_ConditionalOnTheETag(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("If-None-Match") == `"v1"` {
-			notModified++
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		full++
 		w.Header().Set("ETag", `"v1"`)
 		_, _ = w.Write([]byte("frame"))
 	}))
 	defer srv.Close()
-
-	fetch := newLevelManifestFetcher()
-	for i := range 2 {
-		frame, err := fetch(context.Background(), srv.URL+"/a")
-		if err != nil || string(frame) != "frame" {
-			t.Fatalf("fetch %d: frame=%q err=%v", i+1, frame, err)
-		}
+	frame, etag, err := fetchLevelManifestFrame(context.Background(), srv.URL, "")
+	if err != nil || string(frame) != "frame" || etag != `"v1"` {
+		t.Fatalf("first fetch: frame=%q etag=%q err=%v", frame, etag, err)
 	}
-	if full != 1 || notModified != 1 {
-		t.Fatalf("two fetches of one URL: %d full, %d not-modified; want 1 and 1", full, notModified)
-	}
-	if _, err := fetch(context.Background(), srv.URL+"/b"); err != nil {
-		t.Fatalf("other URL: %v", err)
-	}
-	if full != 2 {
-		t.Fatalf("another URL sent the first one's ETag: %d full fetches, want 2", full)
+	frame, etag, err = fetchLevelManifestFrame(context.Background(), srv.URL, etag)
+	if err != nil || frame != nil || etag != `"v1"` {
+		t.Fatalf("conditional fetch: frame=%q etag=%q err=%v, want a 304 (nil frame)", frame, etag, err)
 	}
 }
 
-// A refresh fetches now, inside the refetch window, and reports what it holds.
-func TestLevelManifest_RefreshFetchesInsideTheWindow(t *testing.T) {
-	custom := evr.ToSymbol("mpl_combat_custom_host_level")
-	m, _, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
-	m.HasLevel(context.Background(), levelTestLogger(), custom)
-	levels, sha := m.Refresh(context.Background(), levelTestLogger())
-	if *fetches != 2 {
-		t.Fatalf("a refresh inside the window ran %d fetches in total, want 2", *fetches)
+// Lookups run while refreshes replace the snapshot; with -race this checks the pointer swap is the only sync.
+func TestLevelManifest_LookupsDuringRefresh(t *testing.T) {
+	a, b := evr.ToSymbol("mpl_level_a"), evr.ToSymbol("mpl_level_b")
+	m, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{a}))
+	frames := [][]byte{manifestFrame(t, []evr.Symbol{a}), manifestFrame(t, []evr.Symbol{b})}
+	n := 0
+	m.fetch = func(context.Context, string, string) ([]byte, string, error) {
+		n++
+		return frames[n%2], fmt.Sprintf("e%d", n), nil
 	}
-	if levels != 1 || sha == "" {
-		t.Errorf("refresh reported levels=%d sha=%q, want 1 and the frame's sha256", levels, sha)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 50 {
+			_, _ = m.Refresh(context.Background(), levelTestLogger())
+		}
+	}()
+	for range 5000 {
+		inA, _ := m.HasLevel(a)
+		inB, _ := m.HasLevel(b)
+		_ = inA || inB
 	}
+	<-done
 }
