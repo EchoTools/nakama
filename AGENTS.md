@@ -70,7 +70,7 @@ happened: the log line, the error or the report. Code that looks wrong is not a 
 until something breaks. No issue, no PR.
 
 A PR body is `.github/pull_request_template.md` and nothing else: it links the issue,
-says what behaves differently, why each file changes, the test that fails on main, and
+says who it affects, what behaves differently, why each file changes, the test that fails on main, and
 the log line to watch after deploy. No implementation story, no alternatives
 considered, no "noticed, not changed", no generated-by line.
 
