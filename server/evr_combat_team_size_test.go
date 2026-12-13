@@ -1,15 +1,11 @@
 package server
 
 // Public combat lobbies are 5v5 (DefaultPublicCombatTeamSize = 5, PlayerLimit
-// 10; sprockee, 2026-12-12). The matchmaker ticket is unchanged and still forms
-// 4v4 (min_team_size = max_team_size = 4); backfill fills a match to 10.
-//
-// Combat used to be matchmade 1..5 per team (min_team_size=1, max_team_size=5,
-// DefaultPublicCombatTeamSize=5, PlayerLimit=10), then 4v4 like arena
-// (a0d7395bd). These tests build the ticket properties with the real
-// LobbySessionParameters.MatchmakingParameters and feed them to the real
-// matchmaker processor, so they pin what a combat ticket actually asks for
-// rather than a constant in isolation.
+// 10). The matchmaker ticket still forms 4v4 (min_team_size = max_team_size = 4),
+// and backfill fills a match to 10. These tests build the ticket properties with
+// the real LobbySessionParameters.MatchmakingParameters and feed them to the real
+// matchmaker processor, so they pin what a combat ticket actually asks for rather
+// than a constant in isolation.
 
 import (
 	"fmt"

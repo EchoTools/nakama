@@ -55,6 +55,7 @@ be read at the moment it matters:
 | the thing | where it goes |
 |---|---|
 | why a setting is off, or a constant has that value | a comment at the declaration |
+| who decided something, and when | nowhere in the code: a comment says what the code does and why, and a name or a date is not a why |
 | the status of an issue | a comment on that issue |
 | a defect class worth recognizing again | this file |
 | intended design or behaviour | a `docs/spec-*.md` |

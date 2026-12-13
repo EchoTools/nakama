@@ -12,8 +12,8 @@ import (
 )
 
 // Any party change cancels matchmaking: every ticket that names a member of the party, before or
-// after the change, is removed, and members queue again as the party they are now (sprockee,
-// 2026-10-30). Nakama's own handler already removed the party's tickets on some changes
+// after the change, is removed, and members queue again as the party they are now.
+// Nakama's own handler already removed the party's tickets on some changes
 // (RemovePartyAll on leave, accept, remove and stop); it left a joiner's or leaver's own solo ticket
 // alive and did nothing on a leader change.
 
