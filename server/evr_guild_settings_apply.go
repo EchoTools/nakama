@@ -20,7 +20,7 @@ import (
 
 // guild/settings/apply is how nevr-api, which has already checked the caller and
 // validated the fields, asks nakama to change a guild's settings. Nakama stays the
-// only writer of guild metadata. See docs/spec-guild-settings-apply.md.
+// only writer of guild metadata.
 //
 // The request carries only the settings that changed. Metadata is decoded as a map
 // of raw values, not into GroupMetadata: decoding into the struct is what loses
