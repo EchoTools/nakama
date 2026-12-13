@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -138,6 +139,33 @@ func (m *LevelManifest) refreshIfDue(ctx context.Context, logger runtime.Logger)
 	m.set, m.frameSHA = set, frameSHA
 	m.mu.Unlock()
 	LogInfo(logger, "Level manifest loaded", zap.String("url", url), zap.String("frame_sha256", frameSHA), zap.Int("levels", len(set)))
+}
+
+// Refresh fetches the manifest now, whatever is left of the refetch window, and reports the level set it
+// holds afterwards. A failed fetch keeps the last good set, as a timed refresh does.
+func (m *LevelManifest) Refresh(ctx context.Context, logger runtime.Logger) (levels int, frameSHA string) {
+	m.mu.Lock()
+	m.nextFetch = time.Time{}
+	m.mu.Unlock()
+	m.refreshIfDue(ctx, logger)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.set), m.frameSHA
+}
+
+// LevelManifestRefreshRPC refetches the CDN level manifest now, for when a new one is published, instead of
+// waiting out the refetch window.
+func LevelManifestRefreshRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
+	m, ok := customLevelManifest.(*LevelManifest)
+	if !ok {
+		return "", runtime.NewError("no level manifest to refresh", 13)
+	}
+	levels, frameSHA := m.Refresh(ctx, logger)
+	out, err := json.Marshal(map[string]any{"levels": levels, "frame_sha256": frameSHA})
+	if err != nil {
+		return "", runtime.NewError(err.Error(), 13)
+	}
+	return string(out), nil
 }
 
 func (m *LevelManifest) logRefreshFailure(logger runtime.Logger, url, msg string, err error) {

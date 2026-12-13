@@ -296,21 +296,22 @@ func TestLevelManifest_RefetchWindowAndFrameCache(t *testing.T) {
 	if *fetches != 1 {
 		t.Fatalf("5 lookups inside the window ran %d fetches, want 1", *fetches)
 	}
-	clock.t = clock.t.Add(59 * time.Second)
+	window := levelManifestRefetchInterval
+	clock.t = clock.t.Add(window - time.Second)
 	m.HasLevel(ctx, levelTestLogger(), custom)
 	if *fetches != 1 {
-		t.Fatalf("a lookup at 59s ran a refetch")
+		t.Fatalf("a lookup a second before the window ends ran a refetch")
 	}
 	clock.t = clock.t.Add(2 * time.Second)
 	m.HasLevel(ctx, levelTestLogger(), custom)
 	if *fetches != 2 {
-		t.Fatalf("a lookup at 61s ran %d fetches in total, want 2", *fetches)
+		t.Fatalf("a lookup a second after the window ran %d fetches in total, want 2", *fetches)
 	}
 	// The same frame is not decoded again: its sha256 is the cache key.
 	m.mu.Lock()
 	set := reflect.ValueOf(m.set).Pointer()
 	m.mu.Unlock()
-	clock.t = clock.t.Add(61 * time.Second)
+	clock.t = clock.t.Add(window + time.Second)
 	m.HasLevel(ctx, levelTestLogger(), custom)
 	m.mu.Lock()
 	again := reflect.ValueOf(m.set).Pointer()
@@ -367,5 +368,19 @@ func TestLevelManifestFetch_SendsTheETagAndReusesTheFrameOn304(t *testing.T) {
 	}
 	if full != 2 {
 		t.Fatalf("another URL sent the first one's ETag: %d full fetches, want 2", full)
+	}
+}
+
+// A refresh fetches now, inside the refetch window, and reports what it holds.
+func TestLevelManifest_RefreshFetchesInsideTheWindow(t *testing.T) {
+	custom := evr.ToSymbol("mpl_combat_custom_host_level")
+	m, _, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
+	m.HasLevel(context.Background(), levelTestLogger(), custom)
+	levels, sha := m.Refresh(context.Background(), levelTestLogger())
+	if *fetches != 2 {
+		t.Fatalf("a refresh inside the window ran %d fetches in total, want 2", *fetches)
+	}
+	if levels != 1 || sha == "" {
+		t.Errorf("refresh reported levels=%d sha=%q, want 1 and the frame's sha256", levels, sha)
 	}
 }

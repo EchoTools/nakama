@@ -232,6 +232,7 @@ func buildEVRRPCRegistrations(rpcHandler *RPCHandler, sbmm *SkillBasedMatchmaker
 		{ID: "healthcheck", Handler: HealthCheckRPC, Permission: &RPCPermission{RequireAuth: false, AllowedGroups: []string{}}},
 
 		// Global service settings - Global operators only
+		{ID: "level/manifest/refresh", Handler: LevelManifestRefreshRPC, Permission: &RPCPermission{RequireAuth: true, AllowedGroups: []string{GroupGlobalOperators}}},
 		{ID: "service/settings", Handler: ServiceSettingsRPC, Permission: &RPCPermission{RequireAuth: true, AllowedGroups: []string{GroupGlobalOperators}}},
 
 		// Matchmaking
