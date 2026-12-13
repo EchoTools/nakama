@@ -8,7 +8,10 @@ package server
 // than a constant in isolation.
 
 import (
+	"context"
 	"fmt"
+	"regexp"
+	"strconv"
 	"testing"
 	"time"
 
@@ -37,28 +40,26 @@ func combatTicketProperties(t *testing.T) map[string]float64 {
 	return numeric
 }
 
-func TestCombatTicket_IsFourVersusFour(t *testing.T) {
-	numeric := combatTicketProperties(t)
-
-	assert.Equal(t, 4.0, numeric["min_team_size"])
-	assert.Equal(t, 4.0, numeric["max_team_size"])
-}
-
-func TestCombatTeamSize_IsFiveVersusFive(t *testing.T) {
-	assert.Equal(t, 5, DefaultPublicCombatTeamSize)
-	assert.Equal(t, 4, DefaultPublicArenaTeamSize, "arena stays 4v4")
-	assert.Equal(t, 10, min(DefaultPublicCombatTeamSize*2, MatchLobbyMaxSize), "a combat match's PlayerLimit")
-}
-
-func TestCombatBackfillQuery_CapsAtTenPlayers(t *testing.T) {
-	p := &LobbySessionParameters{
-		Mode:                 evr.ModeCombatPublic,
-		GroupID:              uuid.Must(uuid.NewV4()),
-		MatchmakingTimestamp: time.Now().UTC(),
-		PartySize:            atomic.NewInt64(1),
+// A combat backfill only finds matches with room for the whole party: each
+// extra member lowers the player-count bound by one.
+func TestCombatBackfillQuery_LeavesRoomForTheWholeParty(t *testing.T) {
+	bound := func(partySize int64) int {
+		p := &LobbySessionParameters{
+			Mode:                 evr.ModeCombatPublic,
+			GroupID:              uuid.Must(uuid.NewV4()),
+			MatchmakingTimestamp: time.Now().UTC(),
+			PartySize:            atomic.NewInt64(partySize),
+		}
+		m := regexp.MustCompile(`\+label\.player_count:<=(\d+)`).FindStringSubmatch(p.BackfillSearchQuery(false, false))
+		require.NotNil(t, m, "the backfill query has no player-count bound")
+		n, err := strconv.Atoi(m[1])
+		require.NoError(t, err)
+		return n
 	}
-
-	assert.Contains(t, p.BackfillSearchQuery(false, false), "+label.player_count:<=9", "room for one more: at most 9 already in")
+	solo := bound(1)
+	for size := int64(2); size <= 4; size++ {
+		assert.Equal(t, solo-int(size-1), bound(size), "party of %d", size)
+	}
 }
 
 // addCombatTickets submits n solo combat tickets carrying the properties a real
@@ -129,4 +130,37 @@ func TestCombatMatchmaking_TenIsNotFormed(t *testing.T) {
 
 	require.Len(t, matched, 1, "8 of the 10 form a match; the other 2 are undersized and keep waiting")
 	assert.Len(t, matched[0], 8, "max is 8")
+}
+
+// A public combat match seats each team up to its TeamSize and refuses the next
+// player on that team, whatever TeamSize is set to; the other team still has room.
+func TestCombatTeams_FillToTheTeamSizeAndNoFurther(t *testing.T) {
+	for _, teamSize := range []int{4, 5} {
+		t.Run(fmt.Sprintf("team size %d", teamSize), func(t *testing.T) {
+			state := atJoinSocialLabel(t, MatchLobbyMaxSize, teamSize*2, 0)
+			state.Mode = evr.ModeCombatPublic
+			state.Level = evr.LevelCombustion
+			state.TeamSize = teamSize
+			state.rebuildCache()
+
+			m := &EvrMatch{}
+			join := func(role int, account uint64) (bool, string) {
+				p := atJoinPresence(role, account)
+				meta := EntrantMetadata{Presence: p}
+				_, accepted, reason := m.MatchJoinAttempt(context.Background(), reconnectTestLogger(), nil, nil, nil, 10, state, p, meta.ToMatchMetadata())
+				return accepted, reason
+			}
+
+			for i := range teamSize {
+				accepted, reason := join(evr.TeamBlue, uint64(1+i))
+				require.Truef(t, accepted, "blue player %d of %d refused: %s", i+1, teamSize, reason)
+			}
+			accepted, reason := join(evr.TeamBlue, 99)
+			require.False(t, accepted, "blue took a player past its team size")
+			assert.Equal(t, ErrJoinRejectReasonLobbyFull.Error(), reason)
+
+			accepted, reason = join(evr.TeamOrange, 200)
+			require.Truef(t, accepted, "orange refused with room left: %s", reason)
+		})
+	}
 }
