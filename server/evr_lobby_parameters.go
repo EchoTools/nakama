@@ -51,7 +51,8 @@ type LobbySessionParameters struct {
 	CreateQueryAddon         string                        `json:"create_query_addon"`
 	Verbose                  bool                          `json:"verbose"`
 	BlockedIDs               []string                      `json:"blocked_ids"`
-	IsModerator              bool                          `json:"is_moderator"` // True if user is a moderator (enforcer or operator), regardless of division
+	ExcludeCDNLevels         bool                          `json:"exclude_cdn_levels"` // The player or a party member cannot load CDN levels (set by lobbyFind); backfill skips lobbies on them
+	IsModerator              bool                          `json:"is_moderator"`       // True if user is a moderator (enforcer or operator), regardless of division
 	MatchmakingRating        *atomic.Pointer[types.Rating] `json:"matchmaking_rating"`
 	EarlyQuitPenaltyLevel    int                           `json:"early_quit_penalty_level"`
 	EarlyQuitMatchmakingTier int32                         `json:"early_quit_matchmaking_tier"`
@@ -289,6 +290,7 @@ func NewLobbyParametersFromRequest(ctx context.Context, logger *zap.Logger, nk r
 			logger.Debug("Failed to load next match", zap.Any("mid", nextMatchID), zap.Error(err))
 		} else {
 			mode = label.Mode
+			level = label.Level
 		}
 	}
 
@@ -628,6 +630,16 @@ func (p *LobbySessionParameters) BackfillSearchQuery(includeMMR bool, includeMax
 		p.BackfillQueryAddon,
 	}
 
+	// A find that asked for a level backfills only into lobbies on it. A plain find carries no level (the
+	// follower and mode-rewrite paths in evr_lobby_find.go unset it on purpose) and adds no level term.
+	if isConcreteLevel(p.Level) {
+		qparts = append(qparts, fmt.Sprintf("+label.level:%s", p.Level.String()))
+	}
+	// A player, or party, that cannot load CDN levels never backfills into a lobby on one.
+	if p.ExcludeCDNLevels {
+		qparts = append(qparts, cdnLevelExclusions()...)
+	}
+
 	// Do not wait to join social lobbies
 	if p.Mode != evr.ModeSocialPublic {
 		qparts = append(qparts, fmt.Sprintf(`+label.start_time:>="%s"`, minStartTime))
@@ -782,7 +794,9 @@ func (p *LobbySessionParameters) MatchmakingParameters(ticketParams *Matchmaking
 		"is_ambassador":          strconv.FormatBool(p.IsAmbassador),
 		"has_suspension_history": strconv.FormatBool(p.HasSuspensionHistoryFlag),
 	}
-	// Public arena and public combat are both 4v4.
+	// The matchmaker forms public arena and public combat as 4v4. Public combat lobbies are 5v5
+	// (DefaultPublicCombatTeamSize = 5): the ticket stays 4v4 on purpose, so the matchmaker forms 8 and
+	// backfill fills a combat match to 10 (evr_combat_team_size_test.go).
 	const minTeamSize, maxTeamSize = 4.0, 4.0
 
 	numericProperties := map[string]float64{

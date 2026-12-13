@@ -56,6 +56,12 @@ func (p *EvrPipeline) lobbyJoin(ctx context.Context, logger *zap.Logger, session
 		lobbyParams.Role = evr.TeamUnassigned
 	}
 
+	// The player, and a party leader's whole party, must be able to load the lobby's level; a party leader
+	// who joins without a member would split the party, so the join is refused instead.
+	if err := p.lobbyJoinLevelCheck(logger, session, sessionParams, lobbyParams, label); err != nil {
+		return err
+	}
+
 	// Do authorization checks related to the lobby's guild.
 	if err := p.lobbyAuthorize(ctx, logger, session, lobbyParams); err != nil {
 		return err
@@ -104,4 +110,36 @@ func (p *EvrPipeline) lobbyJoinEntrant(logger *zap.Logger, session *sessionWS, l
 		return fmt.Errorf("lobbyJoin: %w", err)
 	}
 	return nil
+}
+
+// lobbyJoinLevelCheck refuses a join to a lobby whose level the player's client (selfParams) cannot load, or,
+// when the player leads a party, that any member's client cannot load. The refusal tells the player why.
+func (p *EvrPipeline) lobbyJoinLevelCheck(logger *zap.Logger, session *sessionWS, selfParams *SessionParameters, lobbyParams *LobbySessionParameters, label *MatchLabel) error {
+	if !isCDNLevel(label.Level) {
+		return nil
+	}
+	selfUnable := !selfParams.CanLoadLevel(label.Level)
+	var unable []string
+	if selfUnable {
+		unable = append(unable, session.UserID().String())
+	}
+	group, isLeader := p.currentLobbyParty(session, lobbyParams)
+	if isLeader {
+		unable = append(unable, sessionsUnableToLoadLevel(p.nk.sessionRegistry, partyMemberSessionIDs(group, session.ID()), label.Level)...)
+	}
+	if len(unable) == 0 {
+		return nil
+	}
+	logger.Info("Refused lobby join: the lobby's level needs nevr-runtime 7 or newer",
+		zap.String("mid", label.ID.UUID.String()),
+		zap.String("mode", label.Mode.String()),
+		zap.String("level", label.Level.String()),
+		zap.String("client_version", selfParams.NevrRuntimeVersionOrEmpty()),
+		zap.Bool("party_leader", isLeader),
+		zap.Bool("self_unable", selfUnable),
+		zap.Strings("unable_uids", unable))
+	if selfUnable {
+		return NewLobbyError(BadRequest, cdnLevelRefusal)
+	}
+	return NewLobbyError(BadRequest, cdnLevelRefusal+" (a member of your party cannot load it)")
 }

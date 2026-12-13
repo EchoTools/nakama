@@ -197,7 +197,7 @@ func AllocateMatchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk
 		}
 
 		// Prepare the session with the given match ID
-		label, err = LobbyPrepareSession(ctx, nk, label.ID, settings)
+		label, err = LobbyPrepareSession(ctx, logger, nk, label.ID, settings)
 		if err != nil {
 			return "", runtime.NewError(err.Error(), StatusInvalidArgument)
 		}

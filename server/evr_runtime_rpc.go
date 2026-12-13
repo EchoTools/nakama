@@ -1113,7 +1113,7 @@ func PrepareMatchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk 
 		}
 	}
 
-	label, err = LobbyPrepareSession(ctx, nk, request.MatchID, settings)
+	label, err = LobbyPrepareSession(ctx, logger, nk, request.MatchID, settings)
 	if err != nil || label == nil {
 		return err.Error(), runtime.NewError(err.Error(), StatusInvalidArgument)
 	}

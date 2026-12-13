@@ -16,26 +16,43 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	spectateMinSize = 1
+	spectateMaxSize = MatchLobbyMaxSize - 1
+)
+
+// spectateQuery is the match-list query for a spectate find. A spectator whose client cannot load CDN levels
+// (loadsCDNLevels false) never lists a lobby on one, whether or not the request names a level: a named level
+// it cannot load simply finds nothing.
+func spectateQuery(params *LobbySessionParameters, loadsCDNLevels bool) string {
+	qparts := []string{
+		"+label.open:T",
+		"+label.lobby_type:public",
+		fmt.Sprintf("+label.broadcaster.group_ids:/(%s)/", regexEscapeForBluge(params.GroupID.String())),
+		fmt.Sprintf("+label.mode:%s", params.Mode.String()),
+		fmt.Sprintf("+label.size:>=%d +label.size:<=%d", spectateMinSize, spectateMaxSize),
+	}
+	if params.Level != evr.LevelUnspecified {
+		qparts = append(qparts, fmt.Sprintf("+label.level:%s", params.Level.String()))
+	}
+	if !loadsCDNLevels {
+		qparts = append(qparts, cdnLevelExclusions()...)
+	}
+	return strings.Join(qparts, " ")
+}
+
 func (p *EvrPipeline) lobbyFindSpectate(ctx context.Context, logger *zap.Logger, session *sessionWS, params *LobbySessionParameters) error {
 
 	var (
 		limit   = 100
-		minSize = 1
-		maxSize = MatchLobbyMaxSize - 1
-		qparts  = []string{
-			"+label.open:T",
-			"+label.lobby_type:public",
-			fmt.Sprintf("+label.broadcaster.group_ids:/(%s)/", regexEscapeForBluge(params.GroupID.String())),
-			fmt.Sprintf("+label.mode:%s", params.Mode.String()),
-			fmt.Sprintf("+label.size:>=%d +label.size:<=%d", minSize, maxSize),
-		}
+		minSize = spectateMinSize
+		maxSize = spectateMaxSize
 	)
 
-	if params.Level != evr.LevelUnspecified {
-		qparts = append(qparts, fmt.Sprintf("+label.level:%s", params.Level.String()))
-	}
-
-	query := strings.Join(qparts, " ")
+	// Spectating joins through LobbyJoinEntrants, not lobbyJoin, so the level check is applied here: in the
+	// query, and again per label below so a stale index cannot slip a CDN-level lobby through.
+	selfParams, _ := LoadParams(ctx)
+	query := spectateQuery(params, selfParams.LoadsCDNLevels())
 	// create a delay timer
 	listIntervalDelay := time.NewTimer(250 * time.Millisecond)
 	for {
@@ -92,6 +109,13 @@ func (p *EvrPipeline) lobbyFindSpectate(ctx context.Context, logger *zap.Logger,
 			})
 
 			for _, label := range labels {
+				if !selfParams.CanLoadLevel(label.Level) {
+					logger.Debug("Spectate skipped a lobby whose level the client cannot load",
+						zap.String("mid", label.ID.UUID.String()),
+						zap.String("level", label.Level.String()),
+						zap.String("client_version", selfParams.NevrRuntimeVersionOrEmpty()))
+					continue
+				}
 				entrant, err := EntrantPresenceFromSession(session, uuid.Nil, SpectatorRole, types.Rating{}, label.GetGroupID().String(), 0, "")
 				if err != nil {
 					logger.Warn("Failed to create entrant presence", zap.String("session_id", session.ID().String()), zap.Error(err))

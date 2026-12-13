@@ -26,12 +26,13 @@ type MatchLabelMeta struct {
 type PlayerTags struct {
 	Group             uuid.UUID
 	Mode              evr.Symbol
+	Level             evr.Symbol
 	PlayerGeoHash     string
 	GameServerGeoHash string
 	Latency           int
 }
 
-func NewPlayerTags(group uuid.UUID, mode evr.Symbol, playerGeoHash, gameServerGeoHash string, rtt int) PlayerTags {
+func NewPlayerTags(group uuid.UUID, mode, level evr.Symbol, playerGeoHash, gameServerGeoHash string, rtt int) PlayerTags {
 
 	// Reduce the precision of the geohash to two characters
 	if len(playerGeoHash) > 2 {
@@ -47,6 +48,7 @@ func NewPlayerTags(group uuid.UUID, mode evr.Symbol, playerGeoHash, gameServerGe
 	return PlayerTags{
 		Group:             group,
 		Mode:              mode,
+		Level:             level,
 		PlayerGeoHash:     playerGeoHash,
 		GameServerGeoHash: gameServerGeoHash,
 		Latency:           ((rtt / 2) + (precision_ms / 2)) / precision_ms * precision_ms,
@@ -57,6 +59,7 @@ func (t PlayerTags) AsMap() map[string]string {
 	return map[string]string{
 		"group":              t.Group.String(),
 		"mode":               t.Mode.String(),
+		"level":              t.Level.String(),
 		"player_geohash":     t.PlayerGeoHash,
 		"gameserver_geohash": t.GameServerGeoHash,
 		"latency":            strconv.Itoa(t.Latency),
@@ -97,6 +100,7 @@ func (t MatchStateTags) AsMap() map[string]string {
 
 type MatchmakingStatusTags struct {
 	Mode      string
+	Level     string
 	Group     string
 	PartySize string
 }
@@ -104,6 +108,7 @@ type MatchmakingStatusTags struct {
 func (t MatchmakingStatusTags) AsMap() map[string]string {
 	return map[string]string{
 		"mode":       t.Mode,
+		"level":      t.Level,
 		"group":      t.Group,
 		"party_size": t.PartySize,
 	}
@@ -261,7 +266,7 @@ func metricsUpdateLoop(ctx context.Context, logger runtime.Logger, nk *RuntimeGo
 			matchPlayerCounts[stateTags] = append(matchPlayerCounts[stateTags], activePlayerCount)
 
 			for _, player := range state.State.Players {
-				tags := NewPlayerTags(groupID, state.State.Mode, player.GeoHash, state.State.GameServer.GeoHash, player.PingMillis)
+				tags := NewPlayerTags(groupID, state.State.Mode, state.State.Level, player.GeoHash, state.State.GameServer.GeoHash, player.PingMillis)
 				playerData[tags] += 1
 			}
 		}
@@ -351,6 +356,7 @@ func metricsUpdateLoop(ctx context.Context, logger runtime.Logger, nk *RuntimeGo
 
 				tags := MatchmakingStatusTags{
 					Mode:      lobbyParams.Mode.String(),
+					Level:     boundLevelMetricTag(lobbyParams.Level),
 					Group:     groupID,
 					PartySize: strconv.Itoa(lobbyParams.GetPartySize()),
 				}

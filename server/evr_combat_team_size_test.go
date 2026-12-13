@@ -1,12 +1,15 @@
 package server
 
-// Public combat is 4v4, like arena.
+// Public combat lobbies are 5v5 (DefaultPublicCombatTeamSize = 5, PlayerLimit
+// 10; sprockee, 2026-12-12). The matchmaker ticket is unchanged and still forms
+// 4v4 (min_team_size = max_team_size = 4); backfill fills a match to 10.
 //
 // Combat used to be matchmade 1..5 per team (min_team_size=1, max_team_size=5,
-// DefaultPublicCombatTeamSize=5, PlayerLimit=10). These tests build the ticket
-// properties with the real LobbySessionParameters.MatchmakingParameters and
-// feed them to the real matchmaker processor, so they pin what a combat ticket
-// actually asks for rather than a constant in isolation.
+// DefaultPublicCombatTeamSize=5, PlayerLimit=10), then 4v4 like arena
+// (a0d7395bd). These tests build the ticket properties with the real
+// LobbySessionParameters.MatchmakingParameters and feed them to the real
+// matchmaker processor, so they pin what a combat ticket actually asks for
+// rather than a constant in isolation.
 
 import (
 	"fmt"
@@ -45,12 +48,13 @@ func TestCombatTicket_IsFourVersusFour(t *testing.T) {
 	assert.Equal(t, 4.0, numeric["max_team_size"])
 }
 
-func TestCombatTeamSize_MatchesArena(t *testing.T) {
-	assert.Equal(t, DefaultPublicArenaTeamSize, DefaultPublicCombatTeamSize)
-	assert.Equal(t, 8, min(DefaultPublicCombatTeamSize*2, MatchLobbyMaxSize), "a combat match's PlayerLimit")
+func TestCombatTeamSize_IsFiveVersusFive(t *testing.T) {
+	assert.Equal(t, 5, DefaultPublicCombatTeamSize)
+	assert.Equal(t, 4, DefaultPublicArenaTeamSize, "arena stays 4v4")
+	assert.Equal(t, 10, min(DefaultPublicCombatTeamSize*2, MatchLobbyMaxSize), "a combat match's PlayerLimit")
 }
 
-func TestCombatBackfillQuery_CapsAtEightPlayers(t *testing.T) {
+func TestCombatBackfillQuery_CapsAtTenPlayers(t *testing.T) {
 	p := &LobbySessionParameters{
 		Mode:                 evr.ModeCombatPublic,
 		GroupID:              uuid.Must(uuid.NewV4()),
@@ -58,7 +62,7 @@ func TestCombatBackfillQuery_CapsAtEightPlayers(t *testing.T) {
 		PartySize:            atomic.NewInt64(1),
 	}
 
-	assert.Contains(t, p.BackfillSearchQuery(false, false), "+label.player_count:<=7")
+	assert.Contains(t, p.BackfillSearchQuery(false, false), "+label.player_count:<=9", "room for one more: at most 9 already in")
 }
 
 // addCombatTickets submits n solo combat tickets carrying the properties a real

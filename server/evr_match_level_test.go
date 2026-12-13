@@ -1,67 +1,353 @@
 package server
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/heroiclabs/nakama-common/runtime"
 	"github.com/heroiclabs/nakama/v3/server/evr"
+	"github.com/klauspost/compress/zstd"
+	"go.uber.org/zap"
 )
 
-func TestResolveSessionLevel_InstalledLevels(t *testing.T) {
-	custom := evr.ToSymbol("mpl_combat_custom_host_level")
-	withCustom := &GameServerPresence{InstalledLevels: []evr.Symbol{evr.LevelDyson, custom}}
-	withoutCustom := &GameServerPresence{InstalledLevels: []evr.Symbol{evr.LevelDyson}}
-	reportsNone := &GameServerPresence{}
+// testLevelRootType is the manifest entry type of a level root, copied as a literal so a typo in levelRootType fails.
+const testLevelRootType = "0xe8e38d7781a338a6"
 
-	t.Run("server listing the custom level accepts it", func(t *testing.T) {
-		got, err := resolveSessionLevel(evr.ModeCombatPrivate, custom, withCustom)
-		if err != nil || got != custom {
-			t.Fatalf("got (%v, %v), want (%v, nil)", got, err, custom)
+// manifestFrame builds a zstd-compressed manifest document the way the CDN serves it: labels.<name>.entries[],
+// type and name as "0x" + 16 hex digits. Every level is a level-root entry; other holds names of entries of
+// another type, which are not levels.
+func manifestFrame(t testing.TB, levels []evr.Symbol, other ...uint64) []byte {
+	t.Helper()
+	type entry struct {
+		Platform string `json:"platform"`
+		Type     string `json:"type"`
+		Name     string `json:"name"`
+		SHA256   string `json:"sha256"`
+	}
+	var a, b []entry
+	for i, l := range levels {
+		e := entry{"windows-x86_64", testLevelRootType, fmt.Sprintf("0x%016x", uint64(l)), "00"}
+		if i%2 == 0 {
+			a = append(a, e)
+		} else {
+			b = append(b, e) // a level may sit under any label
+		}
+	}
+	for _, n := range other {
+		a = append(a, entry{"windows-x86_64", "0xbeac1969cb7b8861", fmt.Sprintf("0x%016x", n), "00"})
+	}
+	doc := map[string]any{
+		"schema":         "nevr-cargo-manifest",
+		"schema_version": 1,
+		"labels": map[string]any{
+			"combat_content": map[string]any{"entries": a},
+			"xmas_lobby":     map[string]any{"entries": b},
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	w, err := zstd.NewWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// fakeClock is a settable clock for the manifest refetch window.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time { return c.t }
+
+// manifestWith is a LevelManifest whose fetch serves frame and counts fetches; the clock is the returned one.
+func manifestWith(t testing.TB, frame []byte) (*LevelManifest, *fakeClock, *int) {
+	t.Helper()
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	fetches := 0
+	m := NewLevelManifest(func() string { return "https://manifest.invalid/m.zst" })
+	m.now = clock.now
+	m.fetch = func(context.Context, string) ([]byte, error) {
+		fetches++
+		return frame, nil
+	}
+	return m, clock, &fetches
+}
+
+func levelTestLogger() runtime.Logger { return NewRuntimeGoLogger(zap.NewNop()) }
+
+func TestResolveSessionLevel_CustomLevelGate(t *testing.T) {
+	ctx := context.Background()
+	custom := evr.ToSymbol("mpl_combat_custom_host_level")
+	notListed := evr.ToSymbol("mpl_combat_not_in_manifest")
+	frame := manifestFrame(t, []evr.Symbol{custom, evr.ToSymbol("mpl_other_level"), evr.LevelSocialXMAS}, uint64(notListed))
+	resolve := func(m levelManifestSource, mode, level evr.Symbol) (evr.Symbol, error) {
+		return resolveSessionLevel(ctx, levelTestLogger(), m, mode, level)
+	}
+
+	t.Run("TestShippedLevelPassesAsBefore", func(t *testing.T) {
+		m, _, fetches := manifestWith(t, frame)
+		got, err := resolve(m, evr.ModeCombatPrivate, evr.LevelGauss)
+		if err != nil || got != evr.LevelGauss {
+			t.Errorf("got (%v, %v), want (%v, nil)", got, err, evr.LevelGauss)
+		}
+		if _, err := resolve(m, evr.ModeArenaPrivate, evr.LevelFission); err == nil {
+			t.Error("shipped combat level accepted for arena")
+		}
+		if *fetches != 0 {
+			t.Errorf("a shipped level fetched the manifest %d times", *fetches)
 		}
 	})
-	t.Run("server not listing the custom level rejects it", func(t *testing.T) {
-		for name, gs := range map[string]*GameServerPresence{"other list": withoutCustom, "no list": reportsNone, "nil server": nil} {
-			if _, err := resolveSessionLevel(evr.ModeCombatPrivate, custom, gs); err == nil {
-				t.Errorf("%s: custom level accepted", name)
-			}
-		}
-	})
-	t.Run("shipped level works on any server", func(t *testing.T) {
-		for name, gs := range map[string]*GameServerPresence{"with": withCustom, "without": withoutCustom, "no list": reportsNone, "nil server": nil} {
-			got, err := resolveSessionLevel(evr.ModeCombatPrivate, evr.LevelGauss, gs)
-			if err != nil || got != evr.LevelGauss {
-				t.Errorf("%s: got (%v, %v)", name, got, err)
-			}
-		}
-	})
-	t.Run("unknown mode is still refused", func(t *testing.T) {
-		if _, err := resolveSessionLevel(evr.ToSymbol("not_a_mode"), custom, withCustom); err == nil {
+
+	t.Run("TestUnknownModeStillRefused", func(t *testing.T) {
+		m, _, _ := manifestWith(t, frame)
+		if _, err := resolve(m, evr.ToSymbol("not_a_mode"), custom); err == nil {
 			t.Fatal("unknown mode accepted")
 		}
 	})
-	t.Run("installed level does not leak across servers or into shipped list", func(t *testing.T) {
-		if _, err := resolveSessionLevel(evr.ModeArenaPrivate, evr.LevelFission, withCustom); err == nil {
-			t.Fatal("combat level not listed on server accepted for arena")
-		}
-	})
-	t.Run("shipped level of another mode is refused even when installed", func(t *testing.T) {
-		listsArena := &GameServerPresence{InstalledLevels: []evr.Symbol{evr.LevelArena, evr.LevelDyson}}
-		if _, err := resolveSessionLevel(evr.ModeCombatPrivate, evr.LevelArena, listsArena); err == nil {
-			t.Error("arena level accepted for combat")
-		}
-		if _, err := resolveSessionLevel(evr.ModeArenaPrivate, evr.LevelDyson, listsArena); err == nil {
-			t.Error("combat level accepted for arena")
-		}
-	})
-	t.Run("custom level is accepted for any known mode on a server listing it", func(t *testing.T) {
-		got, err := resolveSessionLevel(evr.ModeArenaPrivate, custom, withCustom)
-		if err != nil || got != custom {
-			t.Fatalf("got (%v, %v), want (%v, nil)", got, err, custom)
-		}
-	})
-	t.Run("unset level picks a shipped level", func(t *testing.T) {
-		got, err := resolveSessionLevel(evr.ModeSocialPrivate, evr.LevelUnspecified, withCustom)
+
+	t.Run("TestUnsetLevelStillBecomesShippedLevel", func(t *testing.T) {
+		m, _, fetches := manifestWith(t, frame)
+		got, err := resolve(m, evr.ModeSocialPrivate, evr.LevelUnspecified)
 		if err != nil || got != evr.LevelSocial {
-			t.Fatalf("got (%v, %v)", got, err)
+			t.Fatalf("got (%v, %v), want (%v, nil)", got, err, evr.LevelSocial)
+		}
+		if *fetches != 0 {
+			t.Errorf("an unset level fetched the manifest %d times", *fetches)
 		}
 	})
+
+	t.Run("TestCustomLevelInManifestPasses", func(t *testing.T) {
+		m, _, _ := manifestWith(t, frame)
+		got, err := resolve(m, evr.ModeCombatPrivate, custom)
+		if err != nil || got != custom {
+			t.Errorf("got (%v, %v), want (%v, nil)", got, err, custom)
+		}
+	})
+
+	t.Run("TestCustomLevelNotInManifestRefused", func(t *testing.T) {
+		m, _, _ := manifestWith(t, frame)
+		_, err := resolve(m, evr.ModeCombatPrivate, notListed)
+		if err == nil {
+			t.Fatal("level absent from the manifest accepted")
+		}
+		if !strings.Contains(err.Error(), "not in manifest") {
+			t.Errorf("error %q does not name the manifest rule", err)
+		}
+	})
+
+	t.Run("TestCustomLevelRefusedWhenManifestNeverFetched", func(t *testing.T) {
+		m := NewLevelManifest(func() string { return "https://manifest.invalid/m.zst" })
+		m.fetch = func(context.Context, string) ([]byte, error) { return nil, errors.New("dial: no route") }
+		_, err := resolve(m, evr.ModeCombatPrivate, custom)
+		if err == nil || !strings.Contains(err.Error(), "never fetched") {
+			t.Fatalf("got %v, want a refusal saying the manifest was never fetched", err)
+		}
+	})
+
+	// mpl_lobby_xmas is in the social modes' lists, and being there does not exempt it from the manifest:
+	// it is a CDN level all the same.
+	t.Run("TestXmasIsASocialCDNLevel", func(t *testing.T) {
+		m, _, fetches := manifestWith(t, frame)
+		for _, mode := range []evr.Symbol{evr.ModeSocialPublic, evr.ModeSocialPrivate, evr.ModeSocialNPE} {
+			got, err := resolve(m, mode, evr.LevelSocialXMAS)
+			if err != nil || got != evr.LevelSocialXMAS {
+				t.Errorf("%v: got (%v, %v), want (%v, nil)", mode, got, err, evr.LevelSocialXMAS)
+			}
+		}
+		if *fetches == 0 {
+			t.Error("mpl_lobby_xmas passed without the manifest being consulted")
+		}
+		if _, err := resolve(m, evr.ModeArenaPrivate, evr.LevelSocialXMAS); err == nil {
+			t.Error("mpl_lobby_xmas accepted for arena")
+		}
+		absent, _, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
+		if _, err := resolve(absent, evr.ModeSocialPrivate, evr.LevelSocialXMAS); err == nil {
+			t.Error("mpl_lobby_xmas accepted while the manifest does not list it")
+		}
+	})
+}
+
+// A social request with no level always gets mpl_lobby_b2, never mpl_lobby_xmas, and an unset level of any
+// mode becomes a stock level.
+func TestResolveSessionLevel_UnsetNeverBecomesACDNLevel(t *testing.T) {
+	ctx := context.Background()
+	m, _, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{evr.LevelSocialXMAS}))
+	for _, mode := range []evr.Symbol{evr.ModeSocialPublic, evr.ModeSocialPrivate, evr.ModeSocialNPE} {
+		for _, unset := range []evr.Symbol{evr.LevelUnspecified, evr.LevelUnloaded} {
+			for range 200 {
+				got, err := resolveSessionLevel(ctx, levelTestLogger(), m, mode, unset)
+				if err != nil || got != evr.LevelSocial {
+					t.Fatalf("%v with level %v: got (%v, %v), want (mpl_lobby_b2, nil)", mode, unset, got, err)
+				}
+			}
+		}
+	}
+	for mode := range evr.LevelsByMode {
+		for range 50 {
+			got, err := resolveSessionLevel(ctx, levelTestLogger(), m, mode, evr.LevelUnspecified)
+			if err != nil || !evr.IsStockLevel(got) {
+				t.Fatalf("%v unset: got (%v, %v), want a stock level", mode, got, err)
+			}
+		}
+	}
+}
+
+// A fetch that fails because the caller's context ended says nothing about the CDN, so it must not spend the
+// 60 s window: the next lookup, with a live context, fetches.
+func TestLevelManifest_CancelledContextDoesNotSpendWindow(t *testing.T) {
+	custom := evr.ToSymbol("mpl_combat_custom_host_level")
+	m, _, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
+	good := m.fetch
+	m.fetch = func(ctx context.Context, url string) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			*fetches++
+			return nil, err
+		}
+		return good(ctx, url)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, loaded := m.HasLevel(cancelled, levelTestLogger(), custom); loaded {
+		t.Fatal("a cancelled fetch loaded a set")
+	}
+	if in, loaded := m.HasLevel(context.Background(), levelTestLogger(), custom); !in || !loaded {
+		t.Fatalf("the lookup after a cancelled fetch: in=%v loaded=%v, want the manifest fetched now", in, loaded)
+	}
+}
+
+func TestLevelManifest_FailedFetchKeepsLastGoodSet(t *testing.T) {
+	ctx := context.Background()
+	custom := evr.ToSymbol("mpl_combat_custom_host_level")
+	m, clock, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
+	if in, loaded := m.HasLevel(ctx, levelTestLogger(), custom); !in || !loaded {
+		t.Fatalf("first fetch: in=%v loaded=%v", in, loaded)
+	}
+	fail := true
+	m.fetch = func(context.Context, string) ([]byte, error) {
+		*fetches++
+		if fail {
+			return nil, errors.New("503 from CDN")
+		}
+		return manifestFrame(t, []evr.Symbol{evr.ToSymbol("mpl_replacement")}), nil
+	}
+	clock.t = clock.t.Add(61 * time.Second)
+	before := *fetches
+	if in, loaded := m.HasLevel(ctx, levelTestLogger(), custom); !in || !loaded {
+		t.Errorf("after a failed refetch: in=%v loaded=%v, want the last good set kept", in, loaded)
+	}
+	if *fetches != before+1 {
+		t.Errorf("a due refetch ran %d fetches, want 1", *fetches-before)
+	}
+	// A garbled frame is a failed fetch as well.
+	m.fetch = func(context.Context, string) ([]byte, error) { *fetches++; return []byte("not zstd"), nil }
+	clock.t = clock.t.Add(61 * time.Second)
+	before = *fetches
+	if in, _ := m.HasLevel(ctx, levelTestLogger(), custom); !in {
+		t.Error("an undecodable frame replaced the last good set")
+	}
+	if *fetches != before+1 {
+		t.Errorf("the undecodable frame case ran %d fetches, want 1", *fetches-before)
+	}
+	// A manifest that decodes to no levels is not trusted over a set that has them.
+	m.fetch = func(context.Context, string) ([]byte, error) { *fetches++; return manifestFrame(t, nil), nil }
+	clock.t = clock.t.Add(61 * time.Second)
+	before = *fetches
+	if in, _ := m.HasLevel(ctx, levelTestLogger(), custom); !in {
+		t.Error("a manifest with no levels replaced the last good set")
+	}
+	if *fetches != before+1 {
+		t.Errorf("the empty manifest case ran %d fetches, want 1", *fetches-before)
+	}
+	// A good fetch afterwards still replaces it.
+	fail = false
+	m.fetch = func(context.Context, string) ([]byte, error) {
+		return manifestFrame(t, []evr.Symbol{evr.ToSymbol("mpl_replacement")}), nil
+	}
+	clock.t = clock.t.Add(61 * time.Second)
+	if in, _ := m.HasLevel(ctx, levelTestLogger(), custom); in {
+		t.Error("a good refetch did not replace the set")
+	}
+}
+
+func TestLevelManifest_RefetchWindowAndFrameCache(t *testing.T) {
+	ctx := context.Background()
+	custom := evr.ToSymbol("mpl_combat_custom_host_level")
+	m, clock, fetches := manifestWith(t, manifestFrame(t, []evr.Symbol{custom}))
+	for range 5 {
+		m.HasLevel(ctx, levelTestLogger(), custom)
+	}
+	if *fetches != 1 {
+		t.Fatalf("5 lookups inside the window ran %d fetches, want 1", *fetches)
+	}
+	clock.t = clock.t.Add(59 * time.Second)
+	m.HasLevel(ctx, levelTestLogger(), custom)
+	if *fetches != 1 {
+		t.Fatalf("a lookup at 59s ran a refetch")
+	}
+	clock.t = clock.t.Add(2 * time.Second)
+	m.HasLevel(ctx, levelTestLogger(), custom)
+	if *fetches != 2 {
+		t.Fatalf("a lookup at 61s ran %d fetches in total, want 2", *fetches)
+	}
+	// The same frame is not decoded again: its sha256 is the cache key.
+	m.mu.Lock()
+	set := reflect.ValueOf(m.set).Pointer()
+	m.mu.Unlock()
+	clock.t = clock.t.Add(61 * time.Second)
+	m.HasLevel(ctx, levelTestLogger(), custom)
+	m.mu.Lock()
+	again := reflect.ValueOf(m.set).Pointer()
+	m.mu.Unlock()
+	if *fetches != 3 || set != again {
+		t.Errorf("an identical frame was decoded again (fetches=%d, same set=%v)", *fetches, set == again)
+	}
+}
+
+func TestLevelManifest_ParseLevelRootsOnly(t *testing.T) {
+	xmas := evr.ToSymbol("mpl_lobby_xmas")
+	if xmas != evr.Symbol(0x502bb0dd84567391) {
+		t.Fatalf("mpl_lobby_xmas hashes to %#x", uint64(xmas))
+	}
+	other := uint64(0x2dfe2e7610506f03)
+	m, _, _ := manifestWith(t, manifestFrame(t, []evr.Symbol{xmas}, other))
+	ctx := context.Background()
+	if in, _ := m.HasLevel(ctx, levelTestLogger(), xmas); !in {
+		t.Error("mpl_lobby_xmas is not in the set")
+	}
+	if in, _ := m.HasLevel(ctx, levelTestLogger(), evr.Symbol(other)); in {
+		t.Error("an entry of another type counted as a level")
+	}
+}
+
+func TestNevrRuntimeVersionAtLeast(t *testing.T) {
+	for version, want := range map[string]bool{
+		"7.0.0": true, "v7.0.0": true, "7.0": true, "7.4.1-rc.1": true, "7.0.0+abc": true, "9.1.0": true,
+		"v7.0.0-12-g09a0ed6-dirty (09a0ed6 Release signed-release)": true,
+		"6.99.9": false, "": false, "7": false, "v7": false, "7.x.1": false, "07.0.0": false, "x7.0.0": false, "7.0abc": false,
+		// The order's cases: a prerelease of 7.0.0 counts as 7.0.0.
+		"6.19.0": false, "6.20.0": false, "7.0.0-dev.19334+c330de77b": true, "7.1.0": true,
+	} {
+		if got := nevrRuntimeVersionAtLeast(version, [3]int{7, 0, 0}); got != want {
+			t.Errorf("nevrRuntimeVersionAtLeast(%q, 7.0.0) = %v, want %v", version, got, want)
+		}
+	}
+	// PATCH counts when the floor has one.
+	if nevrRuntimeVersionAtLeast("7.0.1-rc.1", [3]int{7, 0, 2}) || !nevrRuntimeVersionAtLeast("7.0.2-rc.1", [3]int{7, 0, 2}) {
+		t.Error("PATCH is not compared, or a prerelease sorts below its release")
+	}
 }

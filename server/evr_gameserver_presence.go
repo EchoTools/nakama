@@ -99,23 +99,43 @@ func (g *GameServerPresence) IsPriorityFor(mode evr.Symbol) bool {
 }
 
 // CanHostLevel reports whether the server may be allocated a match on level.
-// A match with no level (unspecified or unloaded) fits any server. A server that
-// reports no installed levels is still eligible; only one that reports a list
+// A match with no level (unspecified or unloaded) fits any server. A CDN level
+// (one outside evr.StockLevels) needs a native nevr-runtime 7.0.0+ server
+// (HostsCustomLevels), whatever its installed-level list says: a list cannot
+// grant a CDN level, and an empty list no longer admits one. Beyond that, a
+// server that reports no installed levels is eligible; one that reports a list
 // without the level is skipped.
 func (g *GameServerPresence) CanHostLevel(level evr.Symbol) bool {
-	if level == evr.LevelUnspecified || level == evr.LevelUnloaded {
+	if !isConcreteLevel(level) {
 		return true
 	}
-	if len(g.InstalledLevels) == 0 {
+	if isCDNLevel(level) && !g.HostsCustomLevels() {
+		return false
+	}
+	if g == nil || len(g.InstalledLevels) == 0 {
 		return true
 	}
 	return slices.Contains(g.InstalledLevels, level)
 }
 
-// HasInstalledLevel reports whether the server explicitly lists level as
-// installed. Unlike CanHostLevel, a server that reported no levels returns false.
-func (g *GameServerPresence) HasInstalledLevel(level evr.Symbol) bool {
-	return g != nil && slices.Contains(g.InstalledLevels, level)
+// RuntimeVersion is the version the server declared at registration (GameServerRegistration.version),
+// "" for a nil server or one that declared none.
+func (g *GameServerPresence) RuntimeVersion() string {
+	if g == nil {
+		return ""
+	}
+	return g.NativeVersion
+}
+
+// HostsCustomLevels reports whether the server runs nevr-runtime 7.0.0 or newer (cdnLevelMinRuntime), the
+// floor for a CDN level. Only a native registration (one made through a login session, the
+// only kind whose version is checked) declares a nevr-runtime version; a server with no version, one that does
+// not parse, or a non-native one does not.
+func (g *GameServerPresence) HostsCustomLevels() bool {
+	if g == nil || !g.NativeSupport {
+		return false
+	}
+	return nevrRuntimeLoadsCDNLevels(g.RuntimeVersion())
 }
 
 func NewGameServerPresence(userId, sessionId uuid.UUID, serverId uint64, internalIP, externalIP net.IP, port uint16, groupIDs []uuid.UUID, defaultRegion string, regionCodes []string, versionLock evr.Symbol, tags, features []string, timeStepUsecs uint32, ipInfo IPInfo, geoPrecision int, isNative bool, nativeVersion string) *GameServerPresence {
