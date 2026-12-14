@@ -106,7 +106,10 @@ func (p *EvrPipeline) processRemoteLogSets(ctx context.Context, logger *zap.Logg
 		p.userRemoteLogJournalRegistry.Add(session.id, session.userID, filteredLogs)
 	}
 	if dispatcher := globalEventDispatcher.Load(); dispatcher != nil {
-		dispatcher.Dispatch(ctx, &EventRemoteLogSet{
+		// ctx is the client's session context. A client sends its last log set as
+		// it quits, so the session can be closed by now, and Dispatch drops an event
+		// whose context is done. The event outlives the session on purpose.
+		dispatcher.Dispatch(context.WithoutCancel(ctx), &EventRemoteLogSet{
 			Node:         p.node,
 			UserID:       session.UserID().String(),
 			SessionID:    session.ID().String(),
@@ -117,7 +120,7 @@ func (p *EvrPipeline) processRemoteLogSets(ctx context.Context, logger *zap.Logg
 		return nil
 	}
 	// Fallback to legacy JSON path if dispatcher not yet initialized
-	return SendEvent(ctx, p.nk, &EventRemoteLogSet{
+	return SendEvent(context.WithoutCancel(ctx), p.nk, &EventRemoteLogSet{
 		Node:         p.node,
 		UserID:       session.UserID().String(),
 		SessionID:    session.ID().String(),
