@@ -925,7 +925,21 @@ func serverExcluded(extIP, username string, excludeLists ...[]string) bool {
 	return false
 }
 
+// LobbyGameServerAllocate chooses a game server for settings and prepares the session on it. A level no candidate
+// server can host is ErrMatchmakingNoAvailableServers, as every other refusal here is. Only lobbyGameServerAllocate
+// reports that the level is the cause, and a social find asks for that.
 func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, groupIDs []string, rttsByEndpoint map[string]int, settings *MatchSettings, regions []string, requireDefaultRegion bool, requireRegion bool, queryAddon string, additionalExcludeList []string) (*MatchLabel, error) {
+	label, err := lobbyGameServerAllocate(ctx, logger, nk, groupIDs, rttsByEndpoint, settings, regions, requireDefaultRegion, requireRegion, queryAddon, additionalExcludeList)
+	var levelErr noServerForLevelError
+	if errors.As(err, &levelErr) {
+		return nil, ErrMatchmakingNoAvailableServers
+	}
+	return label, err
+}
+
+// lobbyGameServerAllocate is LobbyGameServerAllocate. When every candidate was passed over only because it cannot
+// host the level, it fails with noServerForLevelError, which a social find retries on the mode's default level.
+func lobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, groupIDs []string, rttsByEndpoint map[string]int, settings *MatchSettings, regions []string, requireDefaultRegion bool, requireRegion bool, queryAddon string, additionalExcludeList []string) (*MatchLabel, error) {
 
 	if len(groupIDs) == 0 {
 		return nil, fmt.Errorf("no group IDs provided")
@@ -1156,8 +1170,22 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 		return label, nil
 	}
 
+	// No candidate survived, and some servers were passed over only because they cannot host the level: the level
+	// is why there is none. A find asks for that (allocateFindLobby) and retries on the mode's default level.
+	if len(indexes) == 0 && skippedForLevel > 0 {
+		return nil, noServerForLevelError{}
+	}
 	return nil, ErrMatchmakingNoAvailableServers
 }
+
+// noServerForLevelError is ErrMatchmakingNoAvailableServers for an allocation whose every candidate server was
+// skipped because it cannot host the requested level. LobbyGameServerAllocate turns it back into the sentinel, so
+// only lobbyGameServerAllocate, and so only a find (allocateFindLobby), ever returns it.
+type noServerForLevelError struct{}
+
+func (noServerForLevelError) Error() string { return ErrMatchmakingNoAvailableServers.Error() }
+
+func (noServerForLevelError) Unwrap() error { return ErrMatchmakingNoAvailableServers }
 
 type labelIndex struct {
 	Label             *MatchLabel

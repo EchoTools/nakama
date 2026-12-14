@@ -618,24 +618,10 @@ func (p *EvrPipeline) newLobby(ctx context.Context, logger *zap.Logger, lobbyPar
 
 	userBL := loadUserBlacklist(ctx, p.nk, lobbyParams.UserID.String())
 
-	label, err := LobbyGameServerAllocate(ctx, NewRuntimeGoLogger(logger), p.nk, []string{lobbyParams.GroupID.String()}, latestRTTs, settings, []string{lobbyParams.RegionCode}, true, false, ServiceSettings().Matchmaking.QueryAddons.Create, userBL.IPs())
+	label, err := allocateFindLobby(ctx, logger, p.nk, lobbyParams, settings, latestRTTs, userBL.IPs())
 	if err != nil {
-		// Check if this is a region fallback error - for pipeline, auto-select closest
-		var regionErr ErrMatchmakingNoServersInRegion
-		if errors.As(err, &regionErr) && regionErr.FallbackInfo != nil {
-			logger.Info("Auto-selecting closest server for lobby creation (no servers in requested region)",
-				zap.String("requested_region", lobbyParams.RegionCode),
-				zap.String("selected_region", regionErr.FallbackInfo.ClosestRegion),
-				zap.Int("latency_ms", regionErr.FallbackInfo.ClosestLatencyMs))
-
-			// Allocate without region requirement to get the closest server
-			label, err = LobbyGameServerAllocate(ctx, NewRuntimeGoLogger(logger), p.nk, []string{lobbyParams.GroupID.String()}, latestRTTs, settings, nil, true, false, ServiceSettings().Matchmaking.QueryAddons.Create, userBL.IPs())
-		}
-
-		if err != nil {
-			logger.Warn("Failed to allocate game server", zap.Error(err), zap.Any("settings", settings))
-			return nil, err
-		}
+		logger.Warn("Failed to allocate game server", zap.Error(err), zap.Any("settings", settings))
+		return nil, err
 	}
 
 	// SignalPrepareSession (invoked inside LobbyGameServerAllocate) mutates the
@@ -648,6 +634,50 @@ func (p *EvrPipeline) newLobby(ctx context.Context, logger *zap.Logger, lobbyPar
 	flushMatchRegistryLabelUpdates(p.nk)
 
 	return label, nil
+}
+
+// allocateFindLobby allocates the game server for a social find's new lobby. When no server can host the requested
+// level, the find retries once on the mode's default level, so the player gets a lobby rather than an error. Any
+// other failure is returned as it is.
+func allocateFindLobby(ctx context.Context, logger *zap.Logger, nk runtime.NakamaModule, lobbyParams *LobbySessionParameters, settings *MatchSettings, rtts map[string]int, excludes []string) (*MatchLabel, error) {
+	label, err := allocateFindLobbyOnce(ctx, logger, nk, lobbyParams, settings, rtts, excludes)
+	var noServer noServerForLevelError
+	if !errors.As(err, &noServer) {
+		return label, err
+	}
+	levels := evr.LevelsByMode[settings.Mode]
+	if len(levels) == 0 {
+		return nil, err
+	}
+	def := modeDefaultLevel(settings.Mode, levels)
+	if def == settings.Level {
+		return nil, err
+	}
+	logger.Info("Requested level has no game server: retrying on the mode's default level",
+		zap.String("mode", settings.Mode.String()),
+		zap.String("level", settings.Level.String()),
+		zap.String("default_level", def.String()))
+	fallback := *settings
+	fallback.Level = def
+	return allocateFindLobbyOnce(ctx, logger, nk, lobbyParams, &fallback, rtts, excludes)
+}
+
+// allocateFindLobbyOnce is one allocation for a social find's new lobby at settings' level: on the requested region,
+// or on the closest region when the requested one has no server.
+func allocateFindLobbyOnce(ctx context.Context, logger *zap.Logger, nk runtime.NakamaModule, lobbyParams *LobbySessionParameters, settings *MatchSettings, rtts map[string]int, excludes []string) (*MatchLabel, error) {
+	label, err := lobbyGameServerAllocate(ctx, NewRuntimeGoLogger(logger), nk, []string{lobbyParams.GroupID.String()}, rtts, settings, []string{lobbyParams.RegionCode}, true, false, ServiceSettings().Matchmaking.QueryAddons.Create, excludes)
+	// Check if this is a region fallback error - for pipeline, auto-select closest
+	var regionErr ErrMatchmakingNoServersInRegion
+	if errors.As(err, &regionErr) && regionErr.FallbackInfo != nil {
+		logger.Info("Auto-selecting closest server for lobby creation (no servers in requested region)",
+			zap.String("requested_region", lobbyParams.RegionCode),
+			zap.String("selected_region", regionErr.FallbackInfo.ClosestRegion),
+			zap.Int("latency_ms", regionErr.FallbackInfo.ClosestLatencyMs))
+
+		// Allocate without region requirement to get the closest server
+		label, err = lobbyGameServerAllocate(ctx, NewRuntimeGoLogger(logger), nk, []string{lobbyParams.GroupID.String()}, rtts, settings, nil, true, false, ServiceSettings().Matchmaking.QueryAddons.Create, excludes)
+	}
+	return label, err
 }
 
 // flushMatchRegistryLabelUpdates forces the match registry's pending label
