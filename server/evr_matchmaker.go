@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/runtime"
 	"github.com/heroiclabs/nakama/v3/server/evr"
 	"github.com/samber/lo"
@@ -214,10 +215,12 @@ func (m *SkillBasedMatchmaker) EvrMatchmakerFn(ctx context.Context, logger runti
 	// creating new ones. Only build a new match when no open combat matches
 	// exist — otherwise leave the tickets in the queue for the periodic
 	// backfill system, which handles pair-wise joining and team balance.
+	//
+	// The open matches are found with backfill's own query, so the tickets are
+	// only left for a match backfill will fill. A match backfill skips (its
+	// round is closing, or it is on a CDN level) does not hold them back.
 	if modestr == evr.ModeCombatPublic.String() && len(matches) > 0 && nk != nil {
-		query := fmt.Sprintf("+label.open:T +label.mode:%s +label.group_id:%s",
-			evr.ModeCombatPublic.String(),
-			Query.QuoteStringValue(groupID))
+		query := backfillMatchesQuery(uuid.FromStringOrNil(groupID), evr.ModeCombatPublic)
 		openMatches, err := ListMatchStates(ctx, nk, query, 0)
 		if err != nil {
 			logger.WithField("error", err.Error()).Warn("Failed to check for open combat matches")
