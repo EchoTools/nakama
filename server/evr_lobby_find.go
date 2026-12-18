@@ -57,11 +57,7 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 			// (e.g. update matchmaking presence to include match ID before untracking, so followers
 			// can observe the match ID and join directly).
 			defer func() {
-				mmStream := PresenceStream{
-					Mode:    StreamModeMatchmaking,
-					Subject: lobbyParams.GroupID,
-				}
-				p.nk.tracker.Untrack(session.id, mmStream, session.userID)
+				p.untrackLeaderMatchmakingPresence(ctx, session, lobbyParams.GroupID)
 			}()
 		}
 
