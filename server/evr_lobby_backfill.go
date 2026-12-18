@@ -557,11 +557,25 @@ func (b *PostMatchmakerBackfill) ExtractUnmatchedCandidates(candidates [][]runti
 	return result
 }
 
+// backfillSubmissionTime is when the player behind a ticket started queueing.
+//
+// That is the ticket's submission_time property, which every fallback ticket
+// carries over from the first one. The ticket's own CreatedAt restarts each time
+// the ticket is replaced, so it is used only for a ticket without the property.
+// CreatedAt is in nanoseconds (LocalMatchmaker.Add sets it from UnixNano).
+func backfillSubmissionTime(extract *MatchmakerExtract) time.Time {
+	if ts, err := time.Parse(time.RFC3339, extract.StringProperties["submission_time"]); err == nil {
+		return ts
+	}
+	return time.Unix(0, extract.CreatedAt)
+}
+
 // ExtractCandidatesFromMatchmaker extracts BackfillCandidates directly from matchmaker extracts
 // Only the oldest ticket per player/party is kept to avoid duplicate processing
 func (b *PostMatchmakerBackfill) ExtractCandidatesFromMatchmaker(extracts []*MatchmakerExtract) []*BackfillCandidate {
 	// First pass: build all candidates
 	allCandidates := make([]*BackfillCandidate, 0, len(extracts))
+	createdAt := make(map[*BackfillCandidate]int64, len(extracts))
 
 	for _, extract := range extracts {
 		if len(extract.Presences) == 0 {
@@ -599,8 +613,7 @@ func (b *PostMatchmakerBackfill) ExtractCandidatesFromMatchmaker(extracts []*Mat
 		ratingMu := extract.NumericProperties["rating_mu"]
 		maxRTT := extract.NumericProperties["max_rtt"]
 		intervals := extract.Intervals
-		// Use CreatedAt from the extract (in milliseconds)
-		submissionTime := time.UnixMilli(extract.CreatedAt)
+		submissionTime := backfillSubmissionTime(extract)
 
 		// Extract RTTs from numeric properties
 		rtts := make(map[string]int)
@@ -624,11 +637,21 @@ func (b *PostMatchmakerBackfill) ExtractCandidatesFromMatchmaker(extracts []*Mat
 		}
 
 		allCandidates = append(allCandidates, candidate)
+		createdAt[candidate] = extract.CreatedAt
 	}
 
 	// Second pass: deduplicate by keeping only the oldest ticket per player/party
 	// Use session ID as the key for solo players, party ID for parties
 	oldestByKey := make(map[string]*BackfillCandidate)
+
+	// A player's tickets share one submission_time, so the ticket's own creation
+	// time breaks the tie.
+	older := func(a, b *BackfillCandidate) bool {
+		if !a.SubmissionTime.Equal(b.SubmissionTime) {
+			return a.SubmissionTime.Before(b.SubmissionTime)
+		}
+		return createdAt[a] < createdAt[b]
+	}
 
 	for _, candidate := range allCandidates {
 		// Determine the deduplication key
@@ -644,7 +667,7 @@ func (b *PostMatchmakerBackfill) ExtractCandidatesFromMatchmaker(extracts []*Mat
 		}
 
 		// Keep only the oldest ticket for this player/party
-		if existing, ok := oldestByKey[key]; !ok || candidate.SubmissionTime.Before(existing.SubmissionTime) {
+		if existing, ok := oldestByKey[key]; !ok || older(candidate, existing) {
 			oldestByKey[key] = candidate
 		}
 	}
