@@ -41,10 +41,21 @@ func (p *EvrPipeline) lobbySessionRequest(ctx context.Context, logger *zap.Logge
 		return fmt.Errorf("expected evr.LobbySessionRequest, got %T", in)
 	}
 
+	// Before the goroutine starts: a find replaces the one before it in the
+	// order the client sent them.
+	ctx, done := p.beginLobbySessionRequest(ctx, session, request)
+
 	go func() {
+		defer done()
 
 		lobbyParams, err := NewLobbyParametersFromRequest(ctx, logger, p.nk, session, in.(evr.LobbySessionRequest))
 		if err != nil {
+			if lobbyFindReplaced(ctx) {
+				// The client has moved on to a newer find; a failure for
+				// this one would be read as a failure of that one.
+				logger.Debug("Lobby find was replaced by a newer one before its parameters were built", zap.Error(err))
+				return
+			}
 			logger.Error("Failed to create lobby parameters", zap.Error(err))
 			if err := session.SendEvr(LobbySessionFailureFromError(request.GetMode(), request.GetGroupID(), err)); err != nil {
 				logger.Error("Failed to send lobby session failure message", zap.Error(err))
@@ -52,10 +63,7 @@ func (p *EvrPipeline) lobbySessionRequest(ctx context.Context, logger *zap.Logge
 			return
 		}
 
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-
-		ctx = context.WithValue(ctx, ctxLobbyParametersKey{}, lobbyParams)
+		ctx := context.WithValue(ctx, ctxLobbyParametersKey{}, lobbyParams)
 
 		if err := p.handleLobbySessionRequest(ctx, logger, session, request, lobbyParams); err != nil {
 			p.answerLobbySessionRequestError(ctx, logger, session, in, request, lobbyParams, err)

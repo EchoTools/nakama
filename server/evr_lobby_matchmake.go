@@ -285,6 +285,13 @@ func (p *EvrPipeline) lobbyMatchMakeWithFallback(ctx context.Context, logger *za
 		}
 	}
 
+	// A find that was cancelled on its way here (replaced by a newer find, or
+	// cancelled by the player) submits nothing. Its ticket would be live, in
+	// this find's mode, until the loop below saw the cancel.
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	// Add initial ticket (after formation phase for parties, immediately for solo)
 	if err := replaceTicket(ticketConfig); err != nil {
 		return err

@@ -102,6 +102,9 @@ type EvrPipeline struct {
 
 	spamTracker *SpamTracker
 
+	// The find request in flight on each session (beginLobbySessionRequest).
+	lobbyFinds lobbyFindsInFlight
+
 	// SNS Party system — ephemeral maps for protocol bridging
 	snsPartyIDToUUID  *MapOf[uint64, uuid.UUID]
 	snsPartyUUIDToID  *MapOf[uuid.UUID, uint64]
