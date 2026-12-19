@@ -215,6 +215,18 @@ func TestResolveSessionLevel_UnsetNeverBecomesACDNLevel(t *testing.T) {
 	}
 }
 
+// The hash is a literal so a change to ToSymbol or to the level name fails here; the lookup entry
+// makes the symbol print (and marshal) as its name rather than as hex.
+func TestLevelSymbol_MplLobbyXmas(t *testing.T) {
+	const want = evr.Symbol(0x502bb0dd84567391)
+	if got := evr.ToSymbol("mpl_lobby_xmas"); got != want {
+		t.Fatalf("ToSymbol(%q) = %#x, want %#x", "mpl_lobby_xmas", uint64(got), uint64(want))
+	}
+	if got := want.Token().String(); got != "mpl_lobby_xmas" {
+		t.Fatalf("Symbol(%#x).Token() = %q, want %q", uint64(want), got, "mpl_lobby_xmas")
+	}
+}
+
 func TestLevelManifest_ParseLevelRootsOnly(t *testing.T) {
 	xmas := evr.ToSymbol("mpl_lobby_xmas")
 	if xmas != evr.Symbol(0x502bb0dd84567391) {
