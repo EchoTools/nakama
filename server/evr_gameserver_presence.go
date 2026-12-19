@@ -100,16 +100,18 @@ func (g *GameServerPresence) IsPriorityFor(mode evr.Symbol) bool {
 
 // CanHostLevel reports whether the server may be allocated a match on level.
 // A match with no level (unspecified or unloaded) fits any server. A CDN level
-// (one outside evr.StockLevels) needs a native nevr-runtime 7.0.0+ server
-// (HostsCustomLevels), whatever its installed-level list says: a list cannot
-// grant a CDN level, and an empty list no longer admits one. Beyond that, a
-// server that reports no installed levels is eligible; one that reports a list
-// without the level is skipped.
+// (one outside evr.StockLevels) first needs a server that can host custom levels
+// (CanHostCustomLevels: native, nevr-runtime 7.0.0+), whatever its installed-level
+// list says: a list cannot grant a CDN level to an older server. Then the list
+// decides, for stock and CDN levels alike, because the version says the server
+// could load a level, not that it has. A server that reports no installed levels
+// (an older registration) is eligible; one that reports a list without the level
+// is skipped.
 func (g *GameServerPresence) CanHostLevel(level evr.Symbol) bool {
 	if !isLevelSet(level) {
 		return true
 	}
-	if isCDNLevel(level) && !g.HostsCustomLevels() {
+	if isCDNLevel(level) && !g.CanHostCustomLevels() {
 		return false
 	}
 	if g == nil || len(g.InstalledLevels) == 0 {
@@ -127,11 +129,12 @@ func (g *GameServerPresence) RuntimeVersion() string {
 	return g.NativeVersion
 }
 
-// HostsCustomLevels reports whether the server runs nevr-runtime 7.0.0 or newer (cdnLevelMinRuntime), the
-// floor for a CDN level. Only a native registration (one made through a login session, the
-// only kind whose version is checked) declares a nevr-runtime version; a server with no version, one that does
-// not parse, or a non-native one does not.
-func (g *GameServerPresence) HostsCustomLevels() bool {
+// CanHostCustomLevels reports whether the server is capable of hosting CDN levels: it runs
+// nevr-runtime 7.0.0 or newer (cdnLevelMinRuntime). That is a capability from the registration, not
+// proof that a given level is loaded (see InstalledLevels). Only a native registration (one made
+// through a login session, the only kind whose version is checked) declares a nevr-runtime version;
+// a server with no version, one that does not parse, or a non-native one is not capable.
+func (g *GameServerPresence) CanHostCustomLevels() bool {
 	if g == nil || !g.NativeSupport {
 		return false
 	}
