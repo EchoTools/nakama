@@ -131,3 +131,53 @@ func TestGameServerPresenceCanHostLevel(t *testing.T) {
 		})
 	}
 }
+
+// The decision table for CanHostLevel. A CDN level (outside evr.StockLevels) needs a native
+// nevr-runtime 7.0.0+ server; then the server's installed list decides, because the version only says
+// it could load the level, not that it did. An empty list means the server reported none (an older
+// registration, or one with nothing to say), so it does not exclude.
+func TestGameServerPresenceCanHostLevel_Table(t *testing.T) {
+	stock := evr.LevelArena
+	cdn := evr.ToSymbol("mpl_lobby_xmas")
+	other := evr.LevelFission
+
+	server := func(native bool, version string, installed ...evr.Symbol) *GameServerPresence {
+		return &GameServerPresence{NativeSupport: native, NativeVersion: version, InstalledLevels: installed}
+	}
+
+	tests := []struct {
+		name        string
+		g           *GameServerPresence
+		level       evr.Symbol
+		wantHost    bool
+		wantCapable bool
+	}{
+		{"unset level, unspecified", server(true, "7.0.0", other), evr.LevelUnspecified, true, true},
+		{"unset level, unloaded", server(false, "", other), evr.LevelUnloaded, true, false},
+		{"unset level, nil presence", nil, evr.LevelUnspecified, true, false},
+
+		{"stock, pre-7 native, empty list", server(true, "6.19.0"), stock, true, false},
+		{"stock, pre-7 native, lists it", server(true, "6.19.0", stock), stock, true, false},
+		{"stock, pre-7 native, lists others only", server(true, "6.19.0", other), stock, false, false},
+		{"stock, non-native, empty list", server(false, ""), stock, true, false},
+		{"stock, 7.x, empty list", server(true, "7.4.2"), stock, true, true},
+		{"stock, 7.x, lists it", server(true, "7.4.2", stock, other), stock, true, true},
+		{"stock, 7.x, lists others only", server(true, "7.4.2", other), stock, false, true},
+		{"stock, nil presence", nil, stock, true, false},
+
+		{"cdn, pre-7 native, empty list", server(true, "6.19.0"), cdn, false, false},
+		{"cdn, pre-7 native, lists it", server(true, "6.19.0", cdn), cdn, false, false},
+		{"cdn, non-native, empty list", server(false, "7.4.2"), cdn, false, false},
+		{"cdn, native, no version, lists it", server(true, "", cdn), cdn, false, false},
+		{"cdn, 7.x, empty list", server(true, "7.4.2"), cdn, true, true},
+		{"cdn, 7.x, lists it", server(true, "7.4.2", cdn, stock), cdn, true, true},
+		{"cdn, 7.x, lists others only", server(true, "7.4.2", stock), cdn, false, true},
+		{"cdn, nil presence", nil, cdn, false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantHost, tc.g.CanHostLevel(tc.level), "CanHostLevel")
+			assert.Equal(t, tc.wantCapable, tc.g.CanHostCustomLevels(), "CanHostCustomLevels")
+		})
+	}
+}
