@@ -30,6 +30,7 @@ func generateHashPreCache() [256]uint64 {
 var hashLookupArray [0x100]uint64 = generateHashPreCache()
 
 var SymbolCache = map[Symbol]SymbolToken{
+	0x502bb0dd84567391: "mpl_lobby_xmas",
 	0xc8c33e482f601dbe: "uscn",
 	0xf1e60114d33c122a: "us-central-2",
 	0xf1e60114d33c122b: "us-central-3",
