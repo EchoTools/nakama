@@ -871,6 +871,11 @@ type loginProfileReapply struct {
 	// not to strings.ToLower. Keeping the same comparison here is what makes this a
 	// re-evaluation of the original rule rather than a slightly different one.
 	displayNamesOwnedByOthers []string
+
+	// overrideBaselines maps a guild group to the Discord nickname this login
+	// recorded as that group's override baseline. It is re-applied on retry with the
+	// other login mutations, so a version conflict does not drop the baseline.
+	overrideBaselines map[string]string
 }
 
 // apply re-applies the login mutations to profile. It is safe to call repeatedly
@@ -886,6 +891,9 @@ func (r loginProfileReapply) apply(profile *EVRProfile) error {
 	}
 	for _, groupID := range r.usernameOnlyGroupIDs {
 		profile.SetGroupDisplayName(groupID, r.username)
+	}
+	for groupID, nick := range r.overrideBaselines {
+		profile.SetGroupIGNData(groupID, profile.GetGroupIGNData(groupID).WithOverrideNick(nick))
 	}
 	for gID, gn := range profile.DisplayNamesByGroupID() {
 		for _, taken := range r.displayNamesOwnedByOthers {
@@ -911,8 +919,8 @@ func (r loginProfileReapply) apply(profile *EVRProfile) error {
 // This is extracted from the loop body so the decision can be tested directly;
 // initializeSession itself needs a live session, pipeline, storage and Discord
 // client, and is not reachable from a unit test.
-func shouldRefreshIGNFromDiscord(ign GroupInGameName, isActiveGroup bool) bool {
-	if ign.IsProtectedFromDiscordSync() {
+func shouldRefreshIGNFromDiscord(ign GroupInGameName, isActiveGroup bool, memberNick string) bool {
+	if ign.IsProtectedFromDiscordSync(memberNick) {
 		return false
 	}
 	return isActiveGroup || sanitizeDisplayName(ign.DisplayName) == ""
@@ -926,6 +934,7 @@ func shouldRefreshIGNFromDiscord(ign GroupInGameName, isActiveGroup bool) bool {
 func ignFromDiscord(ign GroupInGameName, memberNick string) GroupInGameName {
 	ign.DisplayName = memberNick
 	ign.IsOverride = false
+	ign.OverrideNick = ""
 	return ign
 }
 
@@ -940,6 +949,7 @@ func ignFromDisplayNameHistory(ign GroupInGameName, groupID string, history *Dis
 			ign.GroupID = groupID
 			ign.DisplayName = sanitizeDisplayName(dn)
 			ign.IsOverride = false
+			ign.OverrideNick = ""
 		}
 	}
 	return ign
@@ -1094,6 +1104,7 @@ func (p *EvrPipeline) initializeSession(ctx context.Context, logger *zap.Logger,
 	}
 
 	// Get/Set the current IGN for each guild group.
+	overrideBaselines := make(map[string]string)
 	for groupID, gg := range params.guildGroups {
 		// Default to the username, or whatever was last used.
 		groupIGN := params.profile.GetGroupIGNData(groupID)
@@ -1106,16 +1117,38 @@ func (p *EvrPipeline) initializeSession(ctx context.Context, logger *zap.Logger,
 
 		groupIGN = ignFromDisplayNameHistory(groupIGN, groupID, displayNameHistory)
 
-		if shouldRefreshIGNFromDiscord(groupIGN, groupID == params.profile.ActiveGroupID) {
-			// Update the in-game name for the guild.
-			if member, err := p.discordCache.GuildMember(gg.GuildID, params.profile.DiscordID()); err != nil {
+		// An unlocked override's release and its baseline both depend on the player's
+		// Discord nickname, so it is read when a decision needs it. The refresh below
+		// reuses the same read.
+		isActiveGroup := groupID == params.profile.ActiveGroupID
+		var member *discordgo.Member
+		memberNick := ""
+		if isActiveGroup || sanitizeDisplayName(groupIGN.DisplayName) == "" || (groupIGN.IsOverride && !groupIGN.IsLocked) {
+			m, err := p.discordCache.GuildMember(gg.GuildID, params.profile.DiscordID())
+			if err != nil {
 				if !IsDiscordErrorCode(err, discordgo.ErrCodeUnknownMember) {
 					logger.Warn("Failed to get guild member", zap.String("guild_id", gg.GuildID), zap.String("discord_id", params.profile.DiscordID()), zap.Error(err))
 				}
-			} else if memberNick := InGameName(member); memberNick != "" {
+			} else {
+				member = m
+				memberNick = InGameName(member)
+			}
+		}
+
+		// An unlocked override with no baseline records the nickname now, so the
+		// player's next nickname change releases it. The write goes out with the
+		// login's other mutations (metadataUpdated).
+		if next := groupIGN.WithOverrideNick(memberNick); next.OverrideNick != groupIGN.OverrideNick {
+			groupIGN = next
+			overrideBaselines[groupID] = memberNick
+			metadataUpdated = true
+		}
+
+		if member != nil && shouldRefreshIGNFromDiscord(groupIGN, isActiveGroup, memberNick) {
+			if memberNick != "" {
 				// If the member is found, use it as their in-game name.
 				groupIGN = ignFromDiscord(groupIGN, memberNick)
-			} else if memberNick == "" {
+			} else {
 				// If the group in-game name is empty, remove it; the active group ID will be used.
 				params.profile.DeleteGroupDisplayName(groupID)
 			}
@@ -1301,6 +1334,7 @@ func (p *EvrPipeline) initializeSession(ctx context.Context, logger *zap.Logger,
 			username:                  params.profile.Username(),
 			usernameOnlyGroupIDs:      usernameOnlyGroupIDs,
 			displayNamesOwnedByOthers: displayNamesOwnedByOthers,
+			overrideBaselines:         overrideBaselines,
 		}
 
 		// Use EVRProfileUpdate to persist changes AND invalidate the ServerProfile cache

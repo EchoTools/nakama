@@ -2331,6 +2331,16 @@ func AdminPlayerRenameRPC(ctx context.Context, logger runtime.Logger, db *sql.DB
 			ignData.DisplayName = sanitizedName
 			// Mark as an explicit override so Discord/member sync will not clobber it.
 			ignData.IsOverride = true
+			// The baseline is the Discord nickname now. An unreadable nickname leaves
+			// it empty, and the first sync records one instead.
+			ignData.OverrideNick = ""
+			if gg, err := GuildGroupLoad(ctx, nk, activeGroupID.String()); err != nil {
+				LogWarn(logger, "Could not load guild group for IGN override baseline", zap.Error(err))
+			} else if nick, err := overrideBaselineNick(dg, gg.GuildID, evrProfile.DiscordID()); err != nil {
+				LogWarn(logger, "Could not read Discord nickname for IGN override baseline", zap.Error(err))
+			} else {
+				ignData.OverrideNick = nick
+			}
 			evrProfile.SetGroupIGNData(activeGroupID.String(), ignData)
 
 			if err := EVRProfileUpdate(ctx, nk, targetUserID, evrProfile); err != nil {

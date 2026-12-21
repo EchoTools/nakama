@@ -16,9 +16,10 @@ func TestGroupInGameNameIsProtectedFromDiscordSync(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name string
-		ign  GroupInGameName
-		want bool
+		name       string
+		ign        GroupInGameName
+		memberNick string
+		want       bool
 	}{
 		{
 			// The #586 case. This is what /ign writes when the lock box is
@@ -95,11 +96,51 @@ func TestGroupInGameNameIsProtectedFromDiscordSync(t *testing.T) {
 			ign:  GroupInGameName{},
 			want: false,
 		},
+		{
+			// Baseline rule. The player has not changed their Discord nickname
+			// since the override was set, so the mod's name still holds.
+			name:       "unlocked override is kept while the nick matches its baseline",
+			ign:        GroupInGameName{DisplayName: "Kestrel", IsOverride: true, OverrideNick: "Steady"},
+			memberNick: "Steady",
+			want:       true,
+		},
+		{
+			// The player changed their Discord nickname after the override was
+			// set. The override is released and the nickname can be synced.
+			name:       "unlocked override is released once the nick differs from its baseline",
+			ign:        GroupInGameName{DisplayName: "Kestrel", IsOverride: true, OverrideNick: "Steady"},
+			memberNick: "Renamed",
+			want:       false,
+		},
+		{
+			// A lock is not released by a nickname change. Its meaning is
+			// unchanged by the baseline.
+			name:       "locked override stays protected when the nick differs from its baseline",
+			ign:        GroupInGameName{DisplayName: "Kestrel", IsOverride: true, IsLocked: true, OverrideNick: "Steady"},
+			memberNick: "Renamed",
+			want:       true,
+		},
+		{
+			// A record with no baseline is shielded whatever the nickname is,
+			// until a sync records the nickname as its baseline.
+			name:       "legacy override with no baseline stays protected",
+			ign:        GroupInGameName{DisplayName: "Kestrel", IsOverride: true},
+			memberNick: "Renamed",
+			want:       true,
+		},
+		{
+			// An unknown nickname (member lookup failed) never releases an
+			// override. Only a nickname that is known and different does.
+			name:       "unknown nick never releases an override",
+			ign:        GroupInGameName{DisplayName: "Kestrel", IsOverride: true, OverrideNick: "Steady"},
+			memberNick: "",
+			want:       true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := tc.ign.IsProtectedFromDiscordSync(); got != tc.want {
-				t.Errorf("IsProtectedFromDiscordSync() = %v, want %v (ign=%+v)", got, tc.want, tc.ign)
+			if got := tc.ign.IsProtectedFromDiscordSync(tc.memberNick); got != tc.want {
+				t.Errorf("IsProtectedFromDiscordSync(%q) = %v, want %v (ign=%+v)", tc.memberNick, got, tc.want, tc.ign)
 			}
 		})
 	}
@@ -121,6 +162,7 @@ func TestShouldRefreshIGNFromDiscord(t *testing.T) {
 		name          string
 		ign           GroupInGameName
 		isActiveGroup bool
+		memberNick    string
 		want          bool
 	}{
 		{
@@ -218,12 +260,30 @@ func TestShouldRefreshIGNFromDiscord(t *testing.T) {
 			isActiveGroup: true,
 			want:          false,
 		},
+		{
+			// Baseline rule at the login site. The player changed their nickname
+			// while the override was in place, so the active guild takes the
+			// nickname at login.
+			name:          "override released by a changed nick refreshes in the active group",
+			ign:           GroupInGameName{DisplayName: "Kestrel", IsOverride: true, OverrideNick: "Steady"},
+			isActiveGroup: true,
+			memberNick:    "Renamed",
+			want:          true,
+		},
+		{
+			// Same nick as the baseline: the override holds at login too.
+			name:          "override held by an unchanged nick is kept in the active group",
+			ign:           GroupInGameName{DisplayName: "Kestrel", IsOverride: true, OverrideNick: "Steady"},
+			isActiveGroup: true,
+			memberNick:    "Steady",
+			want:          false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := shouldRefreshIGNFromDiscord(tc.ign, tc.isActiveGroup); got != tc.want {
-				t.Errorf("shouldRefreshIGNFromDiscord(%+v, isActiveGroup=%v) = %v, want %v",
-					tc.ign, tc.isActiveGroup, got, tc.want)
+			if got := shouldRefreshIGNFromDiscord(tc.ign, tc.isActiveGroup, tc.memberNick); got != tc.want {
+				t.Errorf("shouldRefreshIGNFromDiscord(%+v, isActiveGroup=%v, memberNick=%q) = %v, want %v",
+					tc.ign, tc.isActiveGroup, tc.memberNick, got, tc.want)
 			}
 		})
 	}

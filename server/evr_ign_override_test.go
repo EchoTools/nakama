@@ -61,10 +61,10 @@ func TestIGNOverrideDoesNotStrandEmptyDisplayName(t *testing.T) {
 	rec := ignRecordThatSanitizesEmpty(groupID)
 
 	// Part 1 — the refresh must not be suppressed.
-	if got := rec.IsProtectedFromDiscordSync(); got {
+	if got := rec.IsProtectedFromDiscordSync(""); got {
 		t.Errorf("IsProtectedFromDiscordSync(%+v) = true, want false: a name that sanitizes to %q protects nothing", rec, sanitizeDisplayName(rec.DisplayName))
 	}
-	if got := shouldRefreshIGNFromDiscord(rec, true); !got {
+	if got := shouldRefreshIGNFromDiscord(rec, true, ""); !got {
 		t.Errorf("shouldRefreshIGNFromDiscord(%+v, isActiveGroup=true) = false, want true", rec)
 	}
 
@@ -127,12 +127,12 @@ func TestGetGroupIGNDoesNotStrandAnUnrenderableNameInANonActiveGroup(t *testing.
 
 	rec := profile.GetGroupIGNData(otherGroupID)
 
-	if rec.IsProtectedFromDiscordSync() {
+	if rec.IsProtectedFromDiscordSync("") {
 		t.Fatalf("IsProtectedFromDiscordSync(%+v) = true; the #602 fix has regressed", rec)
 	}
 	// A name that renders as nothing is no name, so a non-active group is
 	// refreshed exactly as it would be with no name stored at all.
-	if !shouldRefreshIGNFromDiscord(rec, false) {
+	if !shouldRefreshIGNFromDiscord(rec, false, "") {
 		t.Errorf("shouldRefreshIGNFromDiscord(%+v, isActiveGroup=false) = false, want true: a name that sanitizes to %q must be refreshed", rec, sanitizeDisplayName(rec.DisplayName))
 	}
 	// Until it is, GetGroupIGN falls through to the active group's name.
@@ -218,7 +218,7 @@ func TestIGNFromDiscordClearsOverride(t *testing.T) {
 		if got.IsOverride {
 			t.Errorf("ignFromDiscord(%+v).IsOverride = true, want false: the name came from Discord", rec)
 		}
-		if got.IsProtectedFromDiscordSync() {
+		if got.IsProtectedFromDiscordSync("") {
 			t.Errorf("ignFromDiscord(%+v) = %+v is protected from Discord sync; later nickname changes would be ignored", rec, got)
 		}
 		if got.GroupID != rec.GroupID || got.IsLocked != rec.IsLocked {

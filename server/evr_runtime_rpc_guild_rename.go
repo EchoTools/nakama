@@ -113,6 +113,18 @@ func GuildPlayerRenameRPC(ctx context.Context, logger runtime.Logger, db *sql.DB
 	// read before the concurrent writer committed.
 	var oldName string
 
+	// The Discord nickname at the time of the rename is the baseline the override
+	// is released against. It is read before the write. If it cannot be read, the
+	// first sync records one instead.
+	baselineNick := ""
+	if gg, err := GuildGroupLoad(ctx, nk, groupID); err != nil {
+		LogWarn(logger, "Could not load guild group for IGN override baseline", zap.Error(err))
+	} else if nick, err := overrideBaselineNick(dg, gg.GuildID, evrProfile.DiscordID()); err != nil {
+		LogWarn(logger, "Could not read Discord nickname for IGN override baseline", zap.Error(err))
+	} else {
+		baselineNick = nick
+	}
+
 	// Set the new per-guild display name with override and lock flags
 	setIGN := func(profile *EVRProfile) error {
 		oldName = profile.GetGroupIGNData(groupID).DisplayName
@@ -120,10 +132,11 @@ func GuildPlayerRenameRPC(ctx context.Context, logger runtime.Logger, db *sql.DB
 			oldName = profile.Username()
 		}
 		profile.SetGroupIGNData(groupID, GroupInGameName{
-			GroupID:     groupID,
-			DisplayName: sanitizedName,
-			IsOverride:  true,
-			IsLocked:    request.IsLocked,
+			GroupID:      groupID,
+			DisplayName:  sanitizedName,
+			IsOverride:   true,
+			IsLocked:     request.IsLocked,
+			OverrideNick: baselineNick,
 		})
 		return nil
 	}

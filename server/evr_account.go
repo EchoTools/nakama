@@ -61,6 +61,10 @@ type GroupInGameName struct {
 	DisplayName string `json:"display_name"`
 	IsOverride  bool   `json:"is_override"` // If this is an override for the group
 	IsLocked    bool   `json:"is_locked"`   // If true, prevents user from changing the override
+	// OverrideNick is the Discord nickname in effect when the override was set. An
+	// unlocked override is released once the player's nickname differs from it.
+	// Empty on records written before this field existed.
+	OverrideNick string `json:"override_nick,omitempty"`
 }
 
 type EVRProfile struct {
@@ -322,11 +326,34 @@ func (a EVRProfile) DisplayNamesByGroupID() map[string]string {
 // server/evr_pipeline_login.go:925), so an override that rendered as nothing was
 // overwritten by the Discord nickname rather than sticking. The IsOverride
 // shield #586 added is correct; asking it of the raw string was not.
-func (g GroupInGameName) IsProtectedFromDiscordSync() bool {
+//
+// An unlocked override holds the name only while the player's Discord nickname is
+// the one it had when the override was set (OverrideNick). A changed nickname
+// releases it, so the sync can write the new one. A record with no baseline is
+// held until a sync records one. An unknown nickname releases nothing. A lock is
+// not affected by the nickname.
+func (g GroupInGameName) IsProtectedFromDiscordSync(memberNick string) bool {
 	if g.IsLocked {
 		return true
 	}
-	return g.IsOverride && sanitizeDisplayName(g.DisplayName) != ""
+	if !g.IsOverride || sanitizeDisplayName(g.DisplayName) == "" {
+		return false
+	}
+	if g.OverrideNick == "" || memberNick == "" {
+		return true
+	}
+	return memberNick == g.OverrideNick
+}
+
+// WithOverrideNick returns g with OverrideNick set to memberNick when g is an
+// unlocked override with a name and no baseline yet. Otherwise g is unchanged. An
+// existing baseline is never replaced: it is the nickname the override was set under.
+func (g GroupInGameName) WithOverrideNick(memberNick string) GroupInGameName {
+	if g.IsLocked || !g.IsOverride || g.OverrideNick != "" || memberNick == "" || sanitizeDisplayName(g.DisplayName) == "" {
+		return g
+	}
+	g.OverrideNick = memberNick
+	return g
 }
 
 func (e EVRProfile) GetGroupIGNData(groupID string) GroupInGameName {
