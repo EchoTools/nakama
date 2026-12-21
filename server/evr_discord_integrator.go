@@ -1234,7 +1234,7 @@ func (d *DiscordIntegrator) syncMembersIGN(ctx context.Context, logger *zap.Logg
 	// IsOverride: false, so letting a protected name through here does not just
 	// shadow the override for one session — it destroys it in storage.
 	currentIGN := profile.GetGroupIGNData(groupID)
-	if currentIGN.IsProtectedFromDiscordSync() {
+	if currentIGN.IsProtectedFromDiscordSync(displayName) {
 		return profile, nil
 	}
 

@@ -911,8 +911,8 @@ func (r loginProfileReapply) apply(profile *EVRProfile) error {
 // This is extracted from the loop body so the decision can be tested directly;
 // initializeSession itself needs a live session, pipeline, storage and Discord
 // client, and is not reachable from a unit test.
-func shouldRefreshIGNFromDiscord(ign GroupInGameName, isActiveGroup bool) bool {
-	if ign.IsProtectedFromDiscordSync() {
+func shouldRefreshIGNFromDiscord(ign GroupInGameName, isActiveGroup bool, memberNick string) bool {
+	if ign.IsProtectedFromDiscordSync(memberNick) {
 		return false
 	}
 	return isActiveGroup || sanitizeDisplayName(ign.DisplayName) == ""
@@ -1106,7 +1106,7 @@ func (p *EvrPipeline) initializeSession(ctx context.Context, logger *zap.Logger,
 
 		groupIGN = ignFromDisplayNameHistory(groupIGN, groupID, displayNameHistory)
 
-		if shouldRefreshIGNFromDiscord(groupIGN, groupID == params.profile.ActiveGroupID) {
+		if shouldRefreshIGNFromDiscord(groupIGN, groupID == params.profile.ActiveGroupID, "") {
 			// Update the in-game name for the guild.
 			if member, err := p.discordCache.GuildMember(gg.GuildID, params.profile.DiscordID()); err != nil {
 				if !IsDiscordErrorCode(err, discordgo.ErrCodeUnknownMember) {
