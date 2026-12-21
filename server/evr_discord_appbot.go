@@ -1570,9 +1570,10 @@ func (d *DiscordAppBot) RegisterSlashCommands() error {
 					md.InGameNames = make(map[string]GroupInGameName, 1)
 				}
 				md.InGameNames[groupID] = GroupInGameName{
-					GroupID:     groupID,
-					DisplayName: displayName,
-					IsOverride:  true,
+					GroupID:      groupID,
+					DisplayName:  displayName,
+					IsOverride:   true,
+					OverrideNick: InGameName(member),
 				}
 			}
 

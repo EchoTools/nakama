@@ -1235,7 +1235,9 @@ func (d *DiscordIntegrator) syncMembersIGN(ctx context.Context, logger *zap.Logg
 	// shadow the override for one session — it destroys it in storage.
 	currentIGN := profile.GetGroupIGNData(groupID)
 	if currentIGN.IsProtectedFromDiscordSync(displayName) {
-		return profile, nil
+		// Held by its override. An unlocked override with no baseline records the
+		// current nickname now, so the player's next nickname change releases it.
+		return d.recordOverrideNick(ctx, logger, profile, groupID, displayName)
 	}
 
 	// Check if display name actually changed
@@ -1296,6 +1298,10 @@ func (d *DiscordIntegrator) syncMembersIGN(ctx context.Context, logger *zap.Logg
 		profile.SetGroupDisplayName(groupID, displayName)
 		err := EVRProfileUpdate(ctx, d.nk, profile.ID(), profile)
 		if err == nil {
+			if currentIGN.IsOverride {
+				// The write released an override: the player changed their nickname.
+				logger.Info("Released IGN override on nickname change", zap.String("user_id", profile.ID()), zap.String("group_id", groupID))
+			}
 			break
 		}
 		if !isVersionConflictError(err) || attempt == maxDisplayNameRetries-1 {

@@ -881,11 +881,18 @@ func (d *DiscordAppBot) handleSetIGNModalSubmit(_ context.Context, logger runtim
 	if targetProfile.InGameNames == nil {
 		targetProfile.InGameNames = make(map[string]GroupInGameName)
 	}
+	// The Discord nickname now is the baseline the override is released against.
+	// An unreadable nickname leaves the baseline to the first sync.
+	baselineNick, baselineErr := overrideBaselineNick(d.dg, rawGroupID, rawUserID)
+	if baselineErr != nil {
+		logger.Warn("Could not read Discord nickname for IGN override baseline: %v", baselineErr)
+	}
 	targetProfile.InGameNames[groupID] = GroupInGameName{
-		GroupID:     groupID,
-		DisplayName: sanitizedDisplayName,
-		IsOverride:  true,
-		IsLocked:    isLocked,
+		GroupID:      groupID,
+		DisplayName:  sanitizedDisplayName,
+		IsOverride:   true,
+		IsLocked:     isLocked,
+		OverrideNick: baselineNick,
 	}
 
 	// Save the profile

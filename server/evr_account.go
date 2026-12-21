@@ -326,20 +326,33 @@ func (a EVRProfile) DisplayNamesByGroupID() map[string]string {
 // server/evr_pipeline_login.go:925), so an override that rendered as nothing was
 // overwritten by the Discord nickname rather than sticking. The IsOverride
 // shield #586 added is correct; asking it of the raw string was not.
+//
+// An unlocked override holds the name only while the player's Discord nickname is
+// the one it had when the override was set (OverrideNick). A changed nickname
+// releases it, so the sync can write the new one. A record with no baseline is
+// held until a sync records one. An unknown nickname releases nothing. A lock is
+// not affected by the nickname.
 func (g GroupInGameName) IsProtectedFromDiscordSync(memberNick string) bool {
-	// RED STAGE: stub with the pre-baseline rule. memberNick is not yet consulted.
-	_ = memberNick
 	if g.IsLocked {
 		return true
 	}
-	return g.IsOverride && sanitizeDisplayName(g.DisplayName) != ""
+	if !g.IsOverride || sanitizeDisplayName(g.DisplayName) == "" {
+		return false
+	}
+	if g.OverrideNick == "" || memberNick == "" {
+		return true
+	}
+	return memberNick == g.OverrideNick
 }
 
 // WithOverrideNick returns g with OverrideNick set to memberNick when g is an
-// unlocked override that has a name and no baseline yet. Otherwise g is unchanged.
-// RED STAGE: stub, records nothing.
+// unlocked override with a name and no baseline yet. Otherwise g is unchanged. An
+// existing baseline is never replaced: it is the nickname the override was set under.
 func (g GroupInGameName) WithOverrideNick(memberNick string) GroupInGameName {
-	_ = memberNick
+	if g.IsLocked || !g.IsOverride || g.OverrideNick != "" || memberNick == "" || sanitizeDisplayName(g.DisplayName) == "" {
+		return g
+	}
+	g.OverrideNick = memberNick
 	return g
 }
 
