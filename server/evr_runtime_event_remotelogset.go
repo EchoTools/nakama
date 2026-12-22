@@ -305,10 +305,8 @@ func (s *EventRemoteLogSet) Process(ctx context.Context, logger runtime.Logger, 
 			}
 
 			// NEVR (non-legacy) servers already persist loadout equips themselves.
-			if matchID, _, err := GetMatchIDBySessionID(nk, uuid.FromStringOrNil(s.SessionID)); err == nil && !matchID.IsNil() {
-				if label, err := MatchLabelByID(ctx, nk, matchID); err == nil && label != nil && label.GameServer != nil && label.GameServer.NativeSupport {
-					continue
-				}
+			if remoteLogEquipSavedByGameServer(ctx, nk, msg.SessionUUID(), uuid.FromStringOrNil(s.SessionID), s.Node) {
+				continue
 			}
 
 			category, name, err := msg.GetEquippedCustomization()
@@ -321,67 +319,11 @@ func (s *EventRemoteLogSet) Process(ctx context.Context, logger runtime.Logger, 
 				continue
 			}
 
-			session := sessionRegistry.Get(uuid.FromStringOrNil(s.SessionID))
-			if session == nil {
-				logger.Error("Failed to get session")
-				continue
-			}
-
-			params, ok := LoadParams(session.Context())
-			if !ok {
-				logger.Error("Failed to load params")
-				continue
-			}
-
-			profile, err := EVRProfileLoad(ctx, nk, session.UserID().String())
-			if err != nil {
-				logger.WithField("error", err).Warn("Failed to load account metadata")
-				continue
-			}
-
-			// Update the equipped item in the profile, rejecting any cosmetic the
-			// player does not own (COSMETIC-1). EquipAndSanitize mirrors the
-			// broadcast-path sanitize, so an unowned item (e.g. a VRML finalist tag
-			// on an empty wallet) is reset to the slot default instead of persisted.
-			owned, err := profileOwnedCosmetics(profile)
-			if err != nil {
-				logger.WithField("error", err).Warn("Failed to compute owned cosmetics")
-				continue
-			}
-			// Re-applied on every retry attempt against a freshly loaded
-			// profile, so a conflict costs the write, not the player's equip.
-			//
-			// strips is overwritten, never appended to, and is read only after
-			// the write succeeds. apply runs once here and again per retry
-			// attempt, so accumulating would record one reject as several, and
-			// logging inside the closure would emit a line for an attempt that
-			// was then thrown away by a version conflict.
-			var strips []cosmeticStrip
-			applyEquip := func(p *EVRProfile) error {
-				var applyErr error
-				p.LoadoutCosmetics.Loadout, strips, applyErr = EquipAndSanitize(p.LoadoutCosmetics.Loadout, category, name, owned, nk.MetricsCounterAdd)
-				return applyErr
-			}
-			if err := applyEquip(profile); err != nil {
-				return fmt.Errorf("failed to update equipped item: %w", err)
-			}
-
-			// Retry on version conflict rather than logging and moving on.
-			//
-			// EVRProfileUpdate stopped retrying internally this cycle, so a
-			// conflict now reaches callers -- and this one logged at Warn and
-			// then adopted `profile` into the session parameters anyway. The
-			// player saw the cosmetic equipped for the rest of their session
-			// and it silently reverted on next login, because nothing had been
-			// written. Any later write from that adopted object also started
-			// from a stale version.
-			//
-			// The conflict is not hypothetical: the Discord member sync writes
-			// the same EVRProfile key on ordinary member-update events.
-			// evrProfileUpdateWithRetry is what the release built for this; its
-			// sibling equip path in evr_pipeline_gameserver_loadout.go already
-			// uses it.
-			updated, err := evrProfileUpdateWithRetry(ctx, nk, session.UserID().String(), profile, applyEquip)
+			// The equip is saved for the user the log set came from, without going
+			// through their login session. The client sends the log set on its own
+			// schedule, and the session can be gone by the time it is processed;
+			// requiring it dropped the equip, which then reverted on the next login.
+			updated, err := persistRemoteLogEquip(ctx, logger, nk, s.UserID, category, name)
 			if err != nil {
 				// Do NOT adopt an unpersisted profile. Leaving the session on
 				// the last known-good one means the equip is lost, which the
@@ -391,12 +333,18 @@ func (s *EventRemoteLogSet) Process(ctx context.Context, logger runtime.Logger, 
 				continue
 			}
 
-			// The reject is recorded only now, once the sanitized loadout is
-			// actually persisted. Nothing is sent to the player -- the owner's
-			// ruling is that a reject logs and does not tell them -- and an
-			// equip of an item the player owns produces no line here at all,
-			// because strips is empty.
-			logCosmeticStrips(logger, session.UserID().String(), sanitizePathEquip, strips)
+			// The rest hands the saved profile to the player's login session, if it
+			// is still connected. The equip is saved either way.
+			session := sessionRegistry.Get(uuid.FromStringOrNil(s.SessionID))
+			if session == nil {
+				continue
+			}
+
+			params, ok := LoadParams(session.Context())
+			if !ok {
+				logger.Error("Failed to load params")
+				continue
+			}
 
 			// swap the metadata in the session parameters
 
@@ -1387,6 +1335,93 @@ func VOIPLoudnessRecordMetadataFromString(data string) (*VOIPLoudnessRecordMetad
 		MaxLoudness: maxLoudness,
 		Count:       count,
 	}, nil
+}
+
+// remoteLogEquipSavedByGameServer reports whether an item_equipped remote log
+// was made on a NEVR (NativeSupport) game server, which saves loadouts itself.
+//
+// The match is the one the log names, not the one the player is in now: the
+// client sends the log on its own schedule, and by then the player can have
+// moved from a legacy server to a NEVR one, whose game server never saw the
+// equip. When the log names no match, or that match is gone, the match the
+// login session is in decides.
+func remoteLogEquipSavedByGameServer(ctx context.Context, nk runtime.NakamaModule, matchSessionID, loginSessionID uuid.UUID, node string) bool {
+	if !matchSessionID.IsNil() {
+		if matchID, err := NewMatchID(matchSessionID, node); err == nil {
+			if label, err := MatchLabelByID(ctx, nk, matchID); err == nil && label != nil {
+				return label.GameServer != nil && label.GameServer.NativeSupport
+			}
+		}
+	}
+	if matchID, _, err := GetMatchIDBySessionID(nk, loginSessionID); err == nil && !matchID.IsNil() {
+		if label, err := MatchLabelByID(ctx, nk, matchID); err == nil && label != nil {
+			return label.GameServer != nil && label.GameServer.NativeSupport
+		}
+	}
+	return false
+}
+
+// persistRemoteLogEquip applies one client-reported equip to the stored profile
+// of userID and returns the profile as written.
+func persistRemoteLogEquip(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, userID, category, name string) (*EVRProfile, error) {
+	profile, err := EVRProfileLoad(ctx, nk, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load account metadata: %w", err)
+	}
+
+	// Update the equipped item in the profile, rejecting any cosmetic the
+	// player does not own (COSMETIC-1). EquipAndSanitize mirrors the
+	// broadcast-path sanitize, so an unowned item (e.g. a VRML finalist tag
+	// on an empty wallet) is reset to the slot default instead of persisted.
+	owned, err := profileOwnedCosmetics(profile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compute owned cosmetics: %w", err)
+	}
+	// Re-applied on every retry attempt against a freshly loaded
+	// profile, so a conflict costs the write, not the player's equip.
+	//
+	// strips is overwritten, never appended to, and is read only after
+	// the write succeeds. apply runs once here and again per retry
+	// attempt, so accumulating would record one reject as several, and
+	// logging inside the closure would emit a line for an attempt that
+	// was then thrown away by a version conflict.
+	var strips []cosmeticStrip
+	applyEquip := func(p *EVRProfile) error {
+		var applyErr error
+		p.LoadoutCosmetics.Loadout, strips, applyErr = EquipAndSanitize(p.LoadoutCosmetics.Loadout, category, name, owned, nk.MetricsCounterAdd)
+		return applyErr
+	}
+	if err := applyEquip(profile); err != nil {
+		return nil, fmt.Errorf("failed to update equipped item: %w", err)
+	}
+
+	// Retry on version conflict rather than logging and moving on.
+	//
+	// EVRProfileUpdate stopped retrying internally this cycle, so a
+	// conflict now reaches callers -- and this one logged at Warn and
+	// then adopted `profile` into the session parameters anyway. The
+	// player saw the cosmetic equipped for the rest of their session
+	// and it silently reverted on next login, because nothing had been
+	// written. Any later write from that adopted object also started
+	// from a stale version.
+	//
+	// The conflict is not hypothetical: the Discord member sync writes
+	// the same EVRProfile key on ordinary member-update events.
+	// evrProfileUpdateWithRetry is what the release built for this; its
+	// sibling equip path in evr_pipeline_gameserver_loadout.go already
+	// uses it.
+	updated, err := evrProfileUpdateWithRetry(ctx, nk, userID, profile, applyEquip)
+	if err != nil {
+		return nil, err
+	}
+
+	// The reject is recorded only now, once the sanitized loadout is
+	// actually persisted. Nothing is sent to the player -- the owner's
+	// ruling is that a reject logs and does not tell them -- and an
+	// equip of an item the player owns produces no line here at all,
+	// because strips is empty.
+	logCosmeticStrips(logger, userID, sanitizePathEquip, strips)
+	return updated, nil
 }
 
 // combatBlueWins reads a combat player's result: CombatWins / CombatLosses, the

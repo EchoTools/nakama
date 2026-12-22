@@ -105,6 +105,10 @@ func (p *EvrPipeline) processRemoteLogSets(ctx context.Context, logger *zap.Logg
 	if !session.userID.IsNil() {
 		p.userRemoteLogJournalRegistry.Add(session.id, session.userID, filteredLogs)
 	}
+	// ctx is the client's session context. A client sends its last log set as it
+	// quits, so that context can be done by now, and Dispatch drops an event whose
+	// context is done. The event is meant to outlive the session.
+	ctx = context.WithoutCancel(ctx)
 	if dispatcher := globalEventDispatcher.Load(); dispatcher != nil {
 		dispatcher.Dispatch(ctx, &EventRemoteLogSet{
 			Node:         p.node,
